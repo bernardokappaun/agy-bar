@@ -31,7 +31,7 @@ import tty
 from typing import Any
 import unicodedata
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # ---------------------------------------------------------------------------
 # Built-in defaults & neutral fallback palettes (8-char lowercase rrggbbaa)

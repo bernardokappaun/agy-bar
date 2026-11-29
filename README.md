@@ -12,6 +12,8 @@ A lightweight, native Wayland Spotlight-style launcher bar for the **Antigravity
 - **Per-field manual overrides:** override any individual visual property (background, accent, border radius, font, width, etc.) in `~/.config/agy-bar/config.toml` while keeping the rest synced with your desktop.
 - **Isolated `fuzzel` config:** writes its generated config to `~/.cache/agy-bar/fuzzel.ini` and never modifies your personal `~/.config/fuzzel/fuzzel.ini`.
 - **Hotkey toggle:** pressing your shortcut while the bar is open cleanly closes it.
+- **Assisted shell commands (`$`):** run quick terminal commands (`$fastfetch`, `$ pytest`) in a real PTY with **0 tokens on success** and 1-key `[a]` Antigravity error diagnosis (with automatic secret redaction) on failure.
+- **Smart typo guard:** catches accidental typos on built-in commands or shortcut prefixes (`cofig`, `hlep`, `pp: app`) with a quick confirmation before launching a session.
 - **Localized help menu (EN / PT):** choose English (`"en"`), Portuguese (`"pt"`), or automatic locale detection (`"auto"`) in `config.toml`; built-in triggers work in both languages (`help` / `ajuda`, `open project` / `abrir projeto`).
 - **Zero external Python dependencies:** single stdlib-only Python 3.11+ script.
 
@@ -77,7 +79,7 @@ bindsym $mod+Shift+a exec agy-bar
 |---|---|
 | `<any prompt>` | **Interactive terminal (default):** opens your terminal with `agy --effort low -i "<prompt>"` *(configurable via `default_mode`)*. |
 | `> <prompt>` | **Silent background mode:** runs `agy --effort low -p "<prompt>"` in the background and sends a desktop notification when finished. |
-| `$ <command>` | **Assisted shell command (0 tokens on success):** runs `<command>` inside a real PTY in your terminal (full color, `sudo`, TUIs). On non-zero failure, press `[a]` to hand the scrubbed last 30 lines to `agy` for help—or any other key to close with 0 tokens. |
+| `$<cmd>` / `$ <cmd>` | **Assisted shell command (0 tokens on success):** runs `<cmd>` inside a real PTY in your terminal (`$fastfetch`, `$ sudo dnf update`; `$100` / `$PATH` remain normal AI prompts). On non-zero failure, press `[a]` to hand the redacted last 30 lines to `agy`—or any other key to close with 0 tokens. |
 | `t: [prompt]` | **Interactive terminal override:** opens `agy -i "<prompt>"` (or bare `agy`) in your terminal *(handy if you set `default_mode = "background"`)*. |
 | `p:` / `projects` / `projetos` | Opens a fuzzy picker of your discovered project directories and launches `agy` inside a terminal in that project. |
 | `p: <name>` or `p: <name>: <prompt>` | Jumps straight into `<name>` (or opens the picker if ambiguous), optionally passing an initial interactive prompt. |
