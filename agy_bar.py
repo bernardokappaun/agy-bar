@@ -55,6 +55,7 @@ BUILTIN_PALETTES: dict[str, dict[str, str]] = {
 DEFAULT_CONFIG: dict[str, Any] = {
     "general": {
         "effort": "low",
+        "default_mode": "background",  # "background" | "interactive"
         "prompt_icon": "✦",
         "terminal": "auto",
         "editor": "auto",
@@ -1038,15 +1039,15 @@ def build_help_entries(
 
     builtin_rows: dict[str, list[tuple[str, str]]] = {
         "en": [
+            (">", ">        —  Interactive terminal"),
             ("p:", "p:       —  Open project (p: app)"),
-            ("t:", "t:       —  Interactive terminal"),
-            ("!", "!        —  Alias for t:"),
+            ("c:", "c:       —  Continue last chat"),
             ("config", "config   —  Edit settings"),
         ],
         "pt": [
+            (">", ">        —  Terminal interativo"),
             ("p:", "p:       —  Abrir projeto (p: app)"),
-            ("t:", "t:       —  Terminal interativo"),
-            ("!", "!        —  Atalho para t:"),
+            ("c:", "c:       —  Continuar última conversa"),
             ("config", "config   —  Editar configurações"),
         ],
     }
@@ -1086,6 +1087,11 @@ class ConfigAction:
 
 
 @dataclass(frozen=True)
+class ContinueAction:
+    prompt: str = ""
+
+
+@dataclass(frozen=True)
 class ProjectAction:
     query: str = ""
     prompt: str = ""
@@ -1098,12 +1104,13 @@ class RunAgyAction:
     workdir: Path | None = None
 
 
-Action = HelpAction | ConfigAction | ProjectAction | RunAgyAction
+Action = HelpAction | ConfigAction | ContinueAction | ProjectAction | RunAgyAction
 
 _HELP_TRIGGERS = frozenset({"help", "/help", "!help", "?", "ajuda", "/ajuda", "!ajuda"})
 _CONFIG_TRIGGERS = frozenset(
     {"config", "/config", "configs", "settings", "/settings", "prefs", "configurar", "/configurar"}
 )
+_BARE_CONTINUE_TRIGGERS = frozenset({"c", "c:", "continue", "continuar"})
 
 _BARE_PROJECT_RE = re.compile(
     r"^(?:p|proj|project|projects|projeto|projetos)\s*:?\s*$"
@@ -1145,6 +1152,17 @@ def _split_project_and_prompt(raw_after_trigger: str, full_input: str) -> tuple[
     return (clean_project_query(raw_after_trigger), "")
 
 
+def _expand_shortcut(text: str, config: dict[str, Any]) -> str:
+    """Expand a user-configured `[shortcuts]` prefix if present (longest key first)."""
+    lowered = text.lower()
+    for sc in parse_shortcuts(config):
+        prefix = f"{sc.key.lower()}:"
+        if lowered.startswith(prefix):
+            rest = text[len(prefix) :].strip()
+            return f"{sc.command} {rest}".strip()
+    return text
+
+
 def route_input(
     raw_input: str,
     config: dict[str, Any],
@@ -1165,11 +1183,18 @@ def route_input(
     if norm in _CONFIG_TRIGGERS:
         return ConfigAction()
 
-    # 2. Bare project picker trigger
+    # 2. Continue last conversation (`c`, `c:`, `c: <prompt>`)
+    if norm in _BARE_CONTINUE_TRIGGERS:
+        return ContinueAction(prompt="")
+    if norm.startswith("c:"):
+        rest = text[2:].strip()
+        return ContinueAction(prompt=_expand_shortcut(rest, config) if rest else "")
+
+    # 3. Bare project picker trigger
     if _BARE_PROJECT_RE.match(norm):
         return ProjectAction(query="", prompt="")
 
-    # 3. Explicit project prefix: p:, proj:, project:, projeto:
+    # 4. Explicit project prefix: p:, proj:, project:, projeto:
     if _PREFIX_PROJECT_RE.match(norm):
         after_prefix = text.split(":", 1)[1].strip()
         if ":" in after_prefix:
@@ -1180,14 +1205,14 @@ def route_input(
             )
         return ProjectAction(query=clean_project_query(after_prefix), prompt="")
 
-    # 4. Explicit natural-language project phrases (EN & PT)
+    # 5. Explicit natural-language project phrases (EN & PT)
     for pattern in _EXPLICIT_NATURAL_PROJECT_RES:
         match = pattern.match(norm)
         if match:
             query, prompt = _split_project_and_prompt(match.group(1), text)
             return ProjectAction(query=query, prompt=prompt)
 
-    # 5. Implicit natural-language phrases (guarded: only if project exists)
+    # 6. Implicit natural-language phrases (guarded: only if project exists)
     for pattern in _IMPLICIT_NATURAL_PROJECT_RES:
         match = pattern.match(norm)
         if match:
@@ -1196,28 +1221,24 @@ def route_input(
             if candidate_name and find_project_matches(candidate_name, projects):
                 return ProjectAction(query=candidate_name, prompt=prompt)
 
-    # 6. Interactive terminal prefix: t: / !
-    interactive = False
+    # 7. Mode overrides (`>` forces interactive terminal, `b:` forces background)
+    default_mode = str(config.get("general", {}).get("default_mode", "background")).strip().lower()
+    interactive = default_mode == "interactive"
     remaining = text
-    if remaining.lower().startswith("t:"):
-        interactive = True
-        remaining = remaining[2:].strip()
-    elif remaining.startswith("!"):
+
+    if remaining.startswith(">"):
         interactive = True
         remaining = remaining[1:].strip()
+        if not remaining:
+            return RunAgyAction(prompt="", interactive=True, workdir=default_workdir)
+    elif remaining.lower().startswith("b:"):
+        interactive = False
+        remaining = remaining[2:].strip()
+        if not remaining:
+            return None
 
-    if not remaining:
-        return None
-
-    # 7. User-configured [shortcuts] (longest key first, case-insensitive)
-    prompt = remaining
-    rem_lower = remaining.lower()
-    for sc in parse_shortcuts(config):
-        prefix = f"{sc.key.lower()}:"
-        if rem_lower.startswith(prefix):
-            rest = remaining[len(prefix) :].strip()
-            prompt = f"{sc.command} {rest}".strip()
-            break
+    # 8. User-configured [shortcuts] (longest key first, case-insensitive)
+    prompt = _expand_shortcut(remaining, config)
 
     return RunAgyAction(
         prompt=prompt,
@@ -1586,7 +1607,7 @@ def run_help_flow(
     if selected_token is None:
         selected_token = picked.split()[0]
 
-    if selected_token in ("p:", "config"):
+    if selected_token in ("p:", "c:", "config"):
         return selected_token
 
     rest = run_fuzzel(
@@ -1738,6 +1759,24 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
 
+    if isinstance(action, ContinueAction):
+        agy_bin = resolve_agy_bin(config)
+        effort = str(config.get("general", {}).get("effort", "low"))
+        terminal = str(config.get("general", {}).get("terminal", "auto"))
+        child = (
+            [agy_bin, "--effort", effort, "-c", "-i", action.prompt]
+            if action.prompt
+            else [agy_bin, "-c"]
+        )
+        try:
+            term_argv = build_terminal_argv(terminal, default_workdir, child)
+            spawn_detached(term_argv, default_workdir)
+        except RuntimeError as exc:
+            print(f"agy-bar: error: {exc}", file=sys.stderr)
+            send_notification("agy-bar", str(exc))
+            return 1
+        return 0
+
     if isinstance(action, ProjectAction):
         open_project_flow(action, ini_path, config, projects, prompt_icon)
         return 0
@@ -1749,7 +1788,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if action.interactive:
             terminal = str(config.get("general", {}).get("terminal", "auto"))
-            child = [agy_bin, "--effort", effort, "-i", action.prompt]
+            child = (
+                [agy_bin, "--effort", effort, "-i", action.prompt]
+                if action.prompt
+                else [agy_bin]
+            )
             try:
                 term_argv = build_terminal_argv(terminal, workdir, child)
                 spawn_detached(term_argv, workdir)

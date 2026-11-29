@@ -42,7 +42,9 @@ class TestRoutingAndHelp(unittest.TestCase):
         # Default is English only and compact enough for the 56-char bar
         default_entries = agy_bar.build_help_entries(self.config, home_dir=Path("/nonexistent"))
         joined_en = "\n".join(line for _, line in default_entries)
+        self.assertIn(">        —  Interactive terminal", joined_en)
         self.assertIn("Open project", joined_en)
+        self.assertIn("Continue last chat", joined_en)
         self.assertIn("Edit settings", joined_en)
         self.assertNotIn("Abrir projeto", joined_en)
         self.assertIn("docs:", joined_en)
@@ -55,6 +57,7 @@ class TestRoutingAndHelp(unittest.TestCase):
         pt_entries = agy_bar.build_help_entries(pt_cfg, home_dir=Path("/nonexistent"))
         joined_pt = "\n".join(line for _, line in pt_entries)
         self.assertIn("Abrir projeto", joined_pt)
+        self.assertIn("Continuar última conversa", joined_pt)
         self.assertIn("Editar configurações", joined_pt)
         self.assertNotIn("Open project", joined_pt)
         for _, line in pt_entries[:4]:
@@ -142,17 +145,37 @@ class TestRoutingAndHelp(unittest.TestCase):
             agy_bar.RunAgyAction(prompt="quero trabalhar em um resumo de fisica", interactive=False),
         )
 
-    def test_interactive_and_shortcut_composition(self) -> None:
-        # Longest shortcut key (`docs:` vs `doc:`) wins
-        act = agy_bar.route_input("t: docs: explain theme sync", self.config, self.projects)
+    def test_interactive_continue_default_mode_and_shortcuts(self) -> None:
+        # `>` forces interactive terminal & longest shortcut key (`docs:` vs `doc:`) wins
+        act = agy_bar.route_input("> docs: explain theme sync", self.config, self.projects)
         self.assertEqual(
             act,
             agy_bar.RunAgyAction(prompt="/full-docs explain theme sync", interactive=True),
         )
-        bang = agy_bar.route_input("!doc: quick lookup", self.config, self.projects)
+        # Bare `>` opens interactive agy directly
         self.assertEqual(
-            bang,
-            agy_bar.RunAgyAction(prompt="/docs-helper quick lookup", interactive=True),
+            agy_bar.route_input(">", self.config, self.projects),
+            agy_bar.RunAgyAction(prompt="", interactive=True),
+        )
+        # Continue last chat (`c`, `c:`, `c: prompt`)
+        for trigger in ("c", "C", "c:", "continue", "continuar"):
+            self.assertEqual(
+                agy_bar.route_input(trigger, self.config, self.projects),
+                agy_bar.ContinueAction(prompt=""),
+            )
+        self.assertEqual(
+            agy_bar.route_input("c: doc: follow up", self.config, self.projects),
+            agy_bar.ContinueAction(prompt="/docs-helper follow up"),
+        )
+        # `default_mode = "interactive"` makes plain prompts interactive, `b:` forces background
+        interactive_cfg = agy_bar._deep_merge(self.config, {"general": {"default_mode": "interactive"}})
+        self.assertEqual(
+            agy_bar.route_input("explain git rebase", interactive_cfg, self.projects),
+            agy_bar.RunAgyAction(prompt="explain git rebase", interactive=True),
+        )
+        self.assertEqual(
+            agy_bar.route_input("b: doc: quick lookup", interactive_cfg, self.projects),
+            agy_bar.RunAgyAction(prompt="/docs-helper quick lookup", interactive=False),
         )
 
     def test_terminal_argv_builder(self) -> None:
