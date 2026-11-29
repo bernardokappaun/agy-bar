@@ -1,0 +1,1778 @@
+#!/usr/bin/env python3
+"""agy-bar: Native Wayland floating launcher bar for Antigravity CLI (agy).
+
+Uses upstream `fuzzel` as its UI backend with live COSMIC Desktop theme
+synchronization, per-field manual TOML overrides, project picking, custom
+shortcuts, and interactive/background Antigravity CLI execution.
+"""
+
+from __future__ import annotations
+
+import atexit
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import tomllib
+from typing import Any
+import unicodedata
+
+__version__ = "0.1.0"
+
+# ---------------------------------------------------------------------------
+# Built-in defaults & neutral fallback palettes (8-char lowercase rrggbbaa)
+# ---------------------------------------------------------------------------
+
+BUILTIN_PALETTES: dict[str, dict[str, str]] = {
+    "dark": {
+        "background": "1b1b1bff",
+        "text": "e7e7e7ff",
+        "prompt": "e7e7e7ff",
+        "input": "e7e7e7ff",
+        "match": "63d0dfff",
+        "selection": "262626ff",
+        "selection_text": "e7e7e7ff",
+        "border": "2e2e2eff",
+    },
+    "light": {
+        "background": "f2f2f2ff",
+        "text": "1b1b1bff",
+        "prompt": "1b1b1bff",
+        "input": "1b1b1bff",
+        "match": "007a8cff",
+        "selection": "e0e0e0ff",
+        "selection_text": "1b1b1bff",
+        "border": "ccccccff",
+    },
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "general": {
+        "effort": "low",
+        "prompt_icon": "✦",
+        "terminal": "auto",
+        "editor": "auto",
+        "default_workdir": "~",
+        "language": "en",  # "en" | "pt" | "auto"
+        "agy_bin": "auto",
+        "notify": True,
+        "discover_skills": True,
+    },
+    "projects": {
+        "search_dirs": ["~/projects"],
+        "extra_dirs": [],
+        "include_home_git_repos": False,
+    },
+    "shortcuts": {},
+    "theme": {
+        "mode": "auto",  # "auto" | "dark" | "light"
+        "background_opacity": 0.96,
+        "font_size": 10.5,
+        "symbol_font": "Noto Sans Symbols 2",
+        "width": 56,
+        "anchor": "top",
+        "y_margin": 10,
+        "inner_pad": 0,
+    },
+}
+
+TERMINAL_CANDIDATES: list[tuple[str, list[str]]] = [
+    ("cosmic-term", ["cosmic-term", "--"]),
+    ("ghostty", ["ghostty", "-e"]),
+    ("kitty", ["kitty", "--"]),
+    ("foot", ["foot", "--"]),
+    ("alacritty", ["alacritty", "-e"]),
+    ("wezterm", ["wezterm", "start"]),  # --cwd <dir> -- appended dynamically
+]
+
+KNOWN_TERMINAL_FLAGS: dict[str, list[str]] = {
+    "cosmic-term": ["--"],
+    "ghostty": ["-e"],
+    "kitty": ["--"],
+    "foot": ["--"],
+    "alacritty": ["-e"],
+    "wezterm": ["start"],
+}
+
+# ---------------------------------------------------------------------------
+# XDG helpers
+# ---------------------------------------------------------------------------
+
+
+def xdg_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+
+
+def xdg_cache_home() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+
+
+def xdg_runtime_dir() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and Path(runtime).is_dir():
+        return Path(runtime)
+    return Path(tempfile.gettempdir())
+
+
+def expand_path(raw: str) -> Path:
+    return Path(os.path.expandvars(raw)).expanduser()
+
+
+def send_notification(title: str, body: str, app_name: str = "Antigravity") -> None:
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return
+    try:
+        subprocess.run(
+            [notify_bin, "-a", app_name, title, body[:280]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Minimal recursive-descent RON parser (for COSMIC Desktop theme files)
+# ---------------------------------------------------------------------------
+
+_RON_TOKEN_RE = re.compile(
+    r"""
+    (?P<ws>\s+)
+    | (?P<line_comment>//[^\n]*)
+    | (?P<block_comment>/\*.*?\*/)
+    | (?P<string>"(?:\\.|[^"\\])*")
+    | (?P<number>-?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)
+    | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<punct>[()\[\]{},:])
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+
+
+class RonParseError(ValueError):
+    """Raised when a COSMIC RON file cannot be parsed."""
+
+
+class _RonParser:
+    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+        self._tokens = tokens
+        self._pos = 0
+
+    def _peek(self, offset: int = 0) -> tuple[str, str] | None:
+        idx = self._pos + offset
+        return self._tokens[idx] if idx < len(self._tokens) else None
+
+    def _next(self) -> tuple[str, str]:
+        tok = self._peek()
+        if tok is None:
+            raise RonParseError("Unexpected end of RON input")
+        self._pos += 1
+        return tok
+
+    def parse(self) -> Any:
+        val = self._parse_value()
+        return val
+
+    def _parse_value(self) -> Any:
+        tok = self._peek()
+        if tok is None:
+            raise RonParseError("Expected value")
+        kind, text = tok
+
+        if kind == "string":
+            self._next()
+            return self._unescape_string(text[1:-1])
+
+        if kind == "number":
+            self._next()
+            if "." in text or "e" in text or "E" in text:
+                return float(text)
+            return int(text)
+
+        if kind == "ident":
+            self._next()
+            if text == "true":
+                return True
+            if text == "false":
+                return False
+            if text == "None":
+                return None
+            # Handle named structs/enums like Some(...), Srgba(...), Rgba(...)
+            nxt = self._peek()
+            if nxt == ("punct", "("):
+                inner = self._parse_paren()
+                if text == "Some" and isinstance(inner, tuple) and len(inner) == 1:
+                    return inner[0]
+                return inner
+            return text
+
+        if kind == "punct" and text == "(":
+            return self._parse_paren()
+
+        if kind == "punct" and text == "[":
+            return self._parse_list()
+
+        if kind == "punct" and text == "{":
+            return self._parse_map()
+
+        raise RonParseError(f"Unexpected token: {tok!r}")
+
+    def _parse_paren(self) -> Any:
+        self._expect("punct", "(")
+        if self._peek() == ("punct", ")"):
+            self._next()
+            return ()
+
+        # Distinguish struct (key: val, ...) from tuple (val, val, ...)
+        first = self._peek(0)
+        second = self._peek(1)
+        is_struct = (
+            first is not None
+            and first[0] == "ident"
+            and second == ("punct", ":")
+        )
+
+        if is_struct:
+            result: dict[str, Any] = {}
+            while True:
+                if self._peek() == ("punct", ")"):
+                    self._next()
+                    return result
+                key_tok = self._next()
+                if key_tok[0] not in ("ident", "string"):
+                    raise RonParseError(f"Expected field name, got {key_tok!r}")
+                key = (
+                    self._unescape_string(key_tok[1][1:-1])
+                    if key_tok[0] == "string"
+                    else key_tok[1]
+                )
+                self._expect("punct", ":")
+                result[key] = self._parse_value()
+                if self._peek() == ("punct", ","):
+                    self._next()
+                elif self._peek() == ("punct", ")"):
+                    self._next()
+                    return result
+                else:
+                    raise RonParseError(f"Expected ',' or ')', got {self._peek()!r}")
+        else:
+            items: list[Any] = []
+            while True:
+                if self._peek() == ("punct", ")"):
+                    self._next()
+                    return tuple(items)
+                items.append(self._parse_value())
+                if self._peek() == ("punct", ","):
+                    self._next()
+                elif self._peek() == ("punct", ")"):
+                    self._next()
+                    return tuple(items)
+                else:
+                    raise RonParseError(f"Expected ',' or ')', got {self._peek()!r}")
+
+    def _parse_list(self) -> list[Any]:
+        self._expect("punct", "[")
+        items: list[Any] = []
+        while True:
+            if self._peek() == ("punct", "]"):
+                self._next()
+                return items
+            items.append(self._parse_value())
+            if self._peek() == ("punct", ","):
+                self._next()
+            elif self._peek() == ("punct", "]"):
+                self._next()
+                return items
+            else:
+                raise RonParseError(f"Expected ',' or ']', got {self._peek()!r}")
+
+    def _parse_map(self) -> dict[Any, Any]:
+        self._expect("punct", "{")
+        result: dict[Any, Any] = {}
+        while True:
+            if self._peek() == ("punct", "}"):
+                self._next()
+                return result
+            key = self._parse_value()
+            self._expect("punct", ":")
+            result[key] = self._parse_value()
+            if self._peek() == ("punct", ","):
+                self._next()
+            elif self._peek() == ("punct", "}"):
+                self._next()
+                return result
+            else:
+                raise RonParseError(f"Expected ',' or '}}', got {self._peek()!r}")
+
+    def _expect(self, kind: str, text: str) -> None:
+        tok = self._next()
+        if tok != (kind, text):
+            raise RonParseError(f"Expected {(kind, text)!r}, got {tok!r}")
+
+    @staticmethod
+    def _unescape_string(raw: str) -> str:
+        out: list[str] = []
+        i = 0
+        while i < len(raw):
+            ch = raw[i]
+            if ch == "\\" and i + 1 < len(raw):
+                nxt = raw[i + 1]
+                escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+                out.append(escapes.get(nxt, nxt))
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+
+
+def parse_ron(text: str) -> Any:
+    """Parse a RON document into native Python values (dict, tuple, list, str, float, int, bool, None)."""
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(text):
+        match = _RON_TOKEN_RE.match(text, pos)
+        if not match:
+            raise RonParseError(f"Unexpected character {text[pos]!r} at offset {pos}")
+        pos = match.end()
+        kind = match.lastgroup
+        assert kind is not None
+        if kind in ("ws", "line_comment", "block_comment"):
+            continue
+        tokens.append((kind, match.group(kind)))
+    if not tokens:
+        raise RonParseError("Empty RON input")
+    return _RonParser(tokens).parse()
+
+
+def read_ron_file(path: Path) -> Any | None:
+    if not path.is_file():
+        return None
+    try:
+        return parse_ron(path.read_text(encoding="utf-8"))
+    except (OSError, RonParseError) as exc:
+        print(f"agy-bar: warning: failed to parse {path}: {exc}", file=sys.stderr)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Color & INI normalization
+# ---------------------------------------------------------------------------
+
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+
+def normalize_hex_color(value: Any) -> tuple[str, bool] | None:
+    """Normalize a hex color string to lowercase 8-digit rrggbbaa (no '#').
+
+    Returns (hex_rrggbbaa, had_explicit_alpha) or None if invalid.
+    """
+    if not isinstance(value, str):
+        return None
+    match = _HEX_COLOR_RE.match(value.strip())
+    if not match:
+        return None
+    digits = match.group(1).lower()
+    if len(digits) == 6:
+        return (digits + "ff", False)
+    return (digits, True)
+
+
+def apply_opacity(hex_rrggbbaa: str, opacity: float) -> str:
+    clamped = max(0.0, min(1.0, float(opacity)))
+    alpha_byte = round(clamped * 255)
+    return f"{hex_rrggbbaa[:6]}{alpha_byte:02x}"
+
+
+def ron_color_to_hex(obj: Any) -> str | None:
+    """Convert a COSMIC v2 hex string or v1 RGBA float dict to 8-char lowercase rrggbbaa."""
+    if isinstance(obj, str):
+        parsed = normalize_hex_color(obj)
+        return parsed[0] if parsed else None
+    if not isinstance(obj, dict):
+        return None
+    try:
+        r = float(obj["red"])
+        g = float(obj["green"])
+        b = float(obj["blue"])
+        a = float(obj.get("alpha", 1.0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    parts = [round(max(0.0, min(1.0, c)) * 255) for c in (r, g, b, a)]
+    return "".join(f"{p:02x}" for p in parts)
+
+
+# Backwards-compatible alias
+ron_rgba_to_hex = ron_color_to_hex
+
+
+def sanitize_ini_value(value: Any) -> str:
+    """Strip CR/LF and control characters so INI directives cannot be injected."""
+    cleaned = str(value).replace("\r", " ").replace("\n", " ")
+    return "".join(ch for ch in cleaned if ord(ch) >= 32)
+
+
+# ---------------------------------------------------------------------------
+# Configuration loading
+# ---------------------------------------------------------------------------
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for k, v in base.items():
+        merged[k] = _deep_merge(v, {}) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def load_config(config_path: Path | None = None) -> dict[str, Any]:
+    path = config_path or (xdg_config_home() / "agy-bar" / "config.toml")
+    if not path.is_file():
+        return _deep_merge(DEFAULT_CONFIG, {})
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"agy-bar: warning: invalid config at {path}: {exc}", file=sys.stderr)
+        send_notification("agy-bar", f"Invalid config.toml, using defaults: {exc}")
+        return _deep_merge(DEFAULT_CONFIG, {})
+    if not isinstance(raw, dict):
+        return _deep_merge(DEFAULT_CONFIG, {})
+    return _deep_merge(DEFAULT_CONFIG, raw)
+
+
+# ---------------------------------------------------------------------------
+# Live system theme detection (COSMIC first-class + lightweight fallback)
+# ---------------------------------------------------------------------------
+
+
+_COSMIC_VER_RE = re.compile(r"^v(\d+)$")
+
+
+def _cosmic_version_dirs(component_dir: Path) -> list[Path]:
+    """Return COSMIC schema version dirs sorted highest-first (e.g. v2, v1)."""
+    if not component_dir.is_dir():
+        return []
+    versions: list[tuple[int, Path]] = []
+    try:
+        for child in component_dir.iterdir():
+            if not child.is_dir():
+                continue
+            match = _COSMIC_VER_RE.match(child.name)
+            if match:
+                versions.append((int(match.group(1)), child))
+    except OSError:
+        return []
+    versions.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in versions]
+
+
+def _read_cosmic_key(component_dir: Path, filename: str) -> Any | None:
+    """Read a COSMIC config key from the highest schema version that defines it."""
+    for vdir in _cosmic_version_dirs(component_dir):
+        candidate = vdir / filename
+        if candidate.is_file():
+            val = read_ron_file(candidate)
+            if val is not None:
+                return val
+    return None
+
+
+def detect_desktop_dark_mode(config_home: Path) -> bool:
+    """Detect whether the current desktop prefers dark mode."""
+    # 1. COSMIC Desktop mode file (supports v1, v2, ...)
+    cosmic_mode = _read_cosmic_key(
+        config_home / "cosmic" / "com.system76.CosmicTheme.Mode",
+        "is_dark",
+    )
+    if isinstance(cosmic_mode, bool):
+        return cosmic_mode
+
+    # 2. GTK_THEME env var
+    gtk_theme = os.environ.get("GTK_THEME", "").lower()
+    if gtk_theme:
+        if "dark" in gtk_theme:
+            return True
+        if "light" in gtk_theme:
+            return False
+
+    # 3. GTK 3 settings.ini
+    gtk_ini = config_home / "gtk-3.0" / "settings.ini"
+    if gtk_ini.is_file():
+        try:
+            text = gtk_ini.read_text(encoding="utf-8", errors="ignore")
+            match = re.search(
+                r"^\s*gtk-application-prefer-dark-theme\s*=\s*(\S+)",
+                text,
+                re.MULTILINE | re.IGNORECASE,
+            )
+            if match:
+                val = match.group(1).strip().lower()
+                if val in ("1", "true", "yes"):
+                    return True
+                if val in ("0", "false", "no"):
+                    return False
+        except OSError:
+            pass
+
+    # 4. gsettings (only if present, strict 150ms cap)
+    gsettings = shutil.which("gsettings")
+    if gsettings:
+        try:
+            proc = subprocess.run(
+                [gsettings, "get", "org.gnome.desktop.interface", "color-scheme"],
+                capture_output=True,
+                text=True,
+                timeout=0.15,
+                check=False,
+            )
+            if proc.returncode == 0:
+                out = proc.stdout.strip().lower()
+                if "prefer-dark" in out:
+                    return True
+                if "prefer-light" in out:
+                    return False
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return True
+
+
+_COSMIC_DENSITY_PADDING: dict[str, tuple[int, int]] = {
+    "compact": (10, 6),
+    "standard": (14, 8),
+    "comfortable": (18, 11),
+}
+
+
+def read_cosmic_theme(config_home: Path, is_dark: bool) -> dict[str, Any]:
+    """Read live COSMIC Desktop colors, corner radius, font, density, and active hint (v2 + v1)."""
+    cosmic_dir = config_home / "cosmic"
+    if not cosmic_dir.is_dir():
+        return {}
+
+    variant = "Dark" if is_dark else "Light"
+    theme_root = cosmic_dir / f"com.system76.CosmicTheme.{variant}"
+    builder_root = cosmic_dir / f"com.system76.CosmicTheme.{variant}.Builder"
+    tk_root = cosmic_dir / "com.system76.CosmicTk"
+
+    result: dict[str, Any] = {}
+
+    bg = _read_cosmic_key(theme_root, "background")
+    if isinstance(bg, dict):
+        if color := ron_color_to_hex(bg.get("base")):
+            result["background"] = color
+        if color := ron_color_to_hex(bg.get("on")):
+            result["text"] = color
+            result["prompt"] = color
+            result["input"] = color
+            result["selection_text"] = color
+        if color := ron_color_to_hex(bg.get("divider")):
+            result["border"] = color
+        component = bg.get("component")
+        if isinstance(component, dict):
+            sel = ron_color_to_hex(component.get("selected")) or ron_color_to_hex(
+                component.get("base")
+            )
+            if sel:
+                result["selection"] = sel
+
+    # Fallback if Builder has a custom bg_color while theme background was absent
+    if "background" not in result:
+        builder_bg = _read_cosmic_key(builder_root, "bg_color")
+        if color := ron_color_to_hex(builder_bg):
+            result["background"] = color
+
+    accent = _read_cosmic_key(theme_root, "accent")
+    if isinstance(accent, dict):
+        if color := ron_color_to_hex(accent.get("base")):
+            result["match"] = color
+
+    # Active window hint (only overrides subtle divider border when active_hint > 0)
+    active_hint = _read_cosmic_key(theme_root, "active_hint")
+    if active_hint is None:
+        active_hint = _read_cosmic_key(builder_root, "active_hint")
+    if isinstance(active_hint, int) and not isinstance(active_hint, bool) and active_hint > 0:
+        result["border_width"] = min(active_hint, 3)
+        window_hint = _read_cosmic_key(theme_root, "window_hint")
+        if window_hint is None:
+            window_hint = _read_cosmic_key(builder_root, "window_hint")
+        hint_color = ron_color_to_hex(window_hint) or result.get("match")
+        if hint_color:
+            result["border"] = hint_color
+
+    radii = _read_cosmic_key(theme_root, "corner_radii") or _read_cosmic_key(
+        builder_root, "corner_radii"
+    )
+    if isinstance(radii, dict):
+        # COSMIC presets: Round (radius_m=16), Slightly Round (radius_m=8), Square (radius_m=2)
+        radius_val = radii.get("radius_m")
+        if radius_val is None:
+            radius_val = radii.get("radius_s")
+        if isinstance(radius_val, (tuple, list)) and radius_val:
+            try:
+                result["border_radius"] = max(0, round(float(radius_val[0])))
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(radius_val, (int, float)):
+            result["border_radius"] = max(0, round(float(radius_val)))
+
+    font_cfg = _read_cosmic_key(tk_root, "interface_font")
+    if isinstance(font_cfg, dict):
+        family = font_cfg.get("family")
+        if isinstance(family, str) and family.strip():
+            result["font"] = family.strip()
+
+    density = _read_cosmic_key(tk_root, "interface_density")
+    if isinstance(density, str):
+        pads = _COSMIC_DENSITY_PADDING.get(density.strip().lower())
+        if pads is not None:
+            result["horizontal_pad"], result["vertical_pad"] = pads
+
+    return result
+
+
+def resolve_theme(
+    config: dict[str, Any],
+    config_home: Path | None = None,
+) -> dict[str, Any]:
+    """Merge built-in defaults <- live system theme <- manual user overrides."""
+    cfg_home = config_home or xdg_config_home()
+    theme_cfg = config.get("theme", {})
+    if not isinstance(theme_cfg, dict):
+        theme_cfg = {}
+
+    mode_setting = str(theme_cfg.get("mode", "auto")).strip().lower()
+    if mode_setting == "dark":
+        is_dark = True
+    elif mode_setting == "light":
+        is_dark = False
+    else:
+        is_dark = detect_desktop_dark_mode(cfg_home)
+
+    palette_key = "dark" if is_dark else "light"
+    resolved: dict[str, Any] = {
+        **BUILTIN_PALETTES[palette_key],
+        "font": "sans-serif",
+        "font_size": float(theme_cfg.get("font_size", 10.5)),
+        "symbol_font": str(theme_cfg.get("symbol_font", "Noto Sans Symbols 2")),
+        "border_width": 1,
+        "border_radius": 10,
+        "width": int(theme_cfg.get("width", 56)),
+        "anchor": str(theme_cfg.get("anchor", "top")),
+        "y_margin": int(theme_cfg.get("y_margin", 10)),
+        "horizontal_pad": 14,
+        "vertical_pad": 8,
+        "inner_pad": int(theme_cfg.get("inner_pad", 0)),
+        "prompt_icon": str(config.get("general", {}).get("prompt_icon", "✦")),
+        "fuzzel_include": theme_cfg.get("fuzzel_include"),
+        "is_dark": is_dark,
+    }
+
+    # Layer 2: Live COSMIC theme
+    live = read_cosmic_theme(cfg_home, is_dark)
+    resolved.update(live)
+
+    # Layer 3: Manual color overrides (support `accent` as friendly alias for `match`)
+    bg_had_explicit_alpha = False
+    color_keys = (
+        "background",
+        "text",
+        "prompt",
+        "input",
+        "match",
+        "selection",
+        "selection_text",
+        "border",
+    )
+    # Apply `accent` alias first so explicit `match` wins if both are set
+    if "accent" in theme_cfg and "match" not in theme_cfg:
+        parsed = normalize_hex_color(theme_cfg["accent"])
+        if parsed:
+            resolved["match"] = parsed[0]
+        else:
+            print(
+                f"agy-bar: warning: invalid theme.accent color {theme_cfg['accent']!r}",
+                file=sys.stderr,
+            )
+
+    for key in color_keys:
+        if key not in theme_cfg or theme_cfg[key] is None:
+            continue
+        parsed = normalize_hex_color(theme_cfg[key])
+        if parsed is None:
+            print(
+                f"agy-bar: warning: invalid theme.{key} color {theme_cfg[key]!r}",
+                file=sys.stderr,
+            )
+            continue
+        resolved[key], had_alpha = parsed
+        if key == "background":
+            bg_had_explicit_alpha = had_alpha
+        if key == "text":
+            # Keep text/prompt/input/selection_text cohesive if user only overrode `text`
+            for linked in ("prompt", "input", "selection_text"):
+                if linked not in theme_cfg:
+                    resolved[linked] = parsed[0]
+
+    # Apply background_opacity unless user gave an explicit 8-digit hex background
+    if not bg_had_explicit_alpha:
+        opacity = theme_cfg.get("background_opacity", 0.96)
+        try:
+            resolved["background"] = apply_opacity(resolved["background"], float(opacity))
+        except (TypeError, ValueError):
+            pass
+
+    # Manual non-color overrides
+    for int_key in ("border_radius", "border_width", "horizontal_pad", "vertical_pad"):
+        if int_key in theme_cfg and theme_cfg[int_key] is not None:
+            try:
+                resolved[int_key] = max(0, int(theme_cfg[int_key]))
+            except (TypeError, ValueError):
+                pass
+
+    if "font" in theme_cfg and isinstance(theme_cfg["font"], str) and theme_cfg["font"].strip():
+        resolved["font"] = theme_cfg["font"].strip()
+
+    return resolved
+
+
+def render_fuzzel_ini(theme: dict[str, Any]) -> str:
+    """Render a fuzzel.ini string from a resolved theme dictionary."""
+    font_family = sanitize_ini_value(theme["font"])
+    font_size = theme["font_size"]
+    size_str = f"{font_size:g}" if isinstance(font_size, float) else str(font_size)
+
+    # Preserve custom comma-separated font chains or size specs if user wrote them verbatim
+    if ":size=" in font_family:
+        font_spec = font_family
+    else:
+        font_spec = f"{font_family}:size={size_str}"
+        symbol_font = sanitize_ini_value(theme.get("symbol_font", "")).strip()
+        if symbol_font and "," not in font_family and symbol_font.lower() not in font_family.lower():
+            font_spec = f"{font_spec}, {symbol_font}:size={size_str}"
+
+    prompt_icon = sanitize_ini_value(theme.get("prompt_icon", "✦")).replace('"', '\\"')
+    prompt_value = f'"{prompt_icon}    "' if prompt_icon else '""'
+
+    lines: list[str] = ["[main]"]
+
+    include_path = theme.get("fuzzel_include")
+    if isinstance(include_path, str) and include_path.strip():
+        expanded = expand_path(include_path.strip())
+        if expanded.is_file():
+            lines.append(f"include={sanitize_ini_value(expanded)}")
+
+    lines.extend(
+        [
+            f"font={font_spec}",
+            f"prompt={prompt_value}",
+            f"anchor={sanitize_ini_value(theme['anchor'])}",
+            f"y-margin={int(theme['y_margin'])}",
+            f"width={int(theme['width'])}",
+            f"horizontal-pad={int(theme['horizontal_pad'])}",
+            f"vertical-pad={int(theme['vertical_pad'])}",
+            f"inner-pad={int(theme['inner_pad'])}",
+            "",
+            "[colors]",
+            f"background={sanitize_ini_value(theme['background'])}",
+            f"text={sanitize_ini_value(theme['text'])}",
+            f"prompt={sanitize_ini_value(theme['prompt'])}",
+            f"input={sanitize_ini_value(theme['input'])}",
+            f"match={sanitize_ini_value(theme['match'])}",
+            f"selection={sanitize_ini_value(theme['selection'])}",
+            f"selection-text={sanitize_ini_value(theme['selection_text'])}",
+            f"border={sanitize_ini_value(theme['border'])}",
+            "",
+            "[border]",
+            f"width={int(theme['border_width'])}",
+            f"radius={int(theme['border_radius'])}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def write_fuzzel_ini(content: str, cache_dir: Path | None = None) -> Path:
+    """Atomically write fuzzel.ini to the isolated agy-bar cache directory."""
+    target_dir = cache_dir or (xdg_cache_home() / "agy-bar")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "fuzzel.ini"
+
+    if target.is_file():
+        try:
+            if target.read_text(encoding="utf-8") == content:
+                return target
+        except OSError:
+            pass
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".fuzzel-", suffix=".ini.tmp", dir=target_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+# ---------------------------------------------------------------------------
+# Normalization & project discovery
+# ---------------------------------------------------------------------------
+
+
+def normalize_text(text: str) -> str:
+    """Lowercase and strip diacritics for accent-insensitive matching."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    ascii_only = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return ascii_only.lower()
+
+
+def discover_projects(config: dict[str, Any], home_dir: Path | None = None) -> list[tuple[str, Path]]:
+    """Discover project directories safely (depth-1, deduplicated by realpath)."""
+    home = home_dir or Path.home()
+    proj_cfg = config.get("projects", {})
+    if not isinstance(proj_cfg, dict):
+        proj_cfg = {}
+
+    seen: set[str] = set()
+    projects: list[tuple[str, Path]] = []
+
+    def add_dir(path: Path) -> None:
+        if not path.is_dir():
+            return
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            return
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        projects.append((path.name, path))
+
+    def resolve_user_dir(raw: str) -> Path:
+        if raw.startswith("~"):
+            rel = raw[1:].lstrip("/")
+            return home / rel if rel else home
+        return expand_path(raw)
+
+    # 1. Explicit standalone project directories
+    extra_dirs = proj_cfg.get("extra_dirs", [])
+    if isinstance(extra_dirs, list):
+        for raw in extra_dirs:
+            if isinstance(raw, str) and raw.strip():
+                add_dir(resolve_user_dir(raw.strip()))
+
+    # 2. Parent directories whose depth-1 subdirectories are projects
+    search_dirs = proj_cfg.get("search_dirs", ["~/projects"])
+    if isinstance(search_dirs, list):
+        for raw in search_dirs:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            parent = resolve_user_dir(raw.strip())
+            if not parent.is_dir():
+                continue
+            try:
+                children = sorted(parent.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for child in children:
+                if child.name.startswith("."):
+                    continue
+                if child.is_dir():
+                    add_dir(child)
+
+    # 3. Optional depth-1 git repos directly in $HOME (skip hidden dirs & symlinks)
+    if proj_cfg.get("include_home_git_repos", False):
+        try:
+            children = sorted(home.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            children = []
+        for child in children:
+            if child.name.startswith(".") or child.is_symlink():
+                continue
+            if child.is_dir() and (child / ".git").exists():
+                add_dir(child)
+
+    projects.sort(key=lambda item: (item[0].lower(), str(item[1])))
+    return projects
+
+
+def find_project_matches(
+    query: str,
+    projects: list[tuple[str, Path]],
+) -> list[tuple[str, Path]]:
+    q_norm = normalize_text(query.strip())
+    if not q_norm:
+        return []
+
+    exact = [p for p in projects if normalize_text(p[0]) == q_norm]
+    if exact:
+        return exact
+
+    return [p for p in projects if q_norm in normalize_text(p[0])]
+
+
+def clean_project_query(raw: str) -> str:
+    cleaned = raw.strip()
+    cleaned = re.sub(r"[\s.,!?]+$", "", cleaned)
+    cleaned = re.sub(
+        r"\s+(?:with\s+agy|in\s+(?:the\s+)?terminal|com\s+(?:o\s+)?agy|no\s+terminal)$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"[\s.,!?]+$", "", cleaned)
+    return cleaned.strip()
+
+
+# ---------------------------------------------------------------------------
+# Shortcuts, skills & bilingual help catalog (EN & PT)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ShortcutSpec:
+    key: str
+    command: str
+    description: str
+
+
+def parse_shortcuts(config: dict[str, Any]) -> list[ShortcutSpec]:
+    raw_shortcuts = config.get("shortcuts", {})
+    if not isinstance(raw_shortcuts, dict):
+        return []
+    specs: list[ShortcutSpec] = []
+    for key, val in raw_shortcuts.items():
+        clean_key = str(key).strip().rstrip(":")
+        if not clean_key:
+            continue
+        if isinstance(val, str) and val.strip():
+            specs.append(ShortcutSpec(clean_key, val.strip(), val.strip()))
+        elif isinstance(val, dict):
+            cmd = str(val.get("command", "")).strip()
+            if not cmd:
+                continue
+            desc = str(val.get("description") or cmd).strip()
+            specs.append(ShortcutSpec(clean_key, cmd, desc))
+    # Longest key first for unambiguous prefix matching
+    specs.sort(key=lambda s: (-len(s.key), s.key.lower()))
+    return specs
+
+
+def discover_global_skills(
+    config: dict[str, Any],
+    home_dir: Path | None = None,
+) -> list[str]:
+    if not config.get("general", {}).get("discover_skills", True):
+        return []
+    skills_dir = (home_dir or Path.home()) / ".gemini" / "config" / "skills"
+    if not skills_dir.is_dir():
+        return []
+    names: list[str] = []
+    try:
+        for child in sorted(skills_dir.iterdir(), key=lambda p: p.name.lower()):
+            if child.is_dir() and (child / "SKILL.md").is_file():
+                names.append(child.name)
+    except OSError:
+        return []
+    return names
+
+
+def resolve_language(config: dict[str, Any]) -> str:
+    lang = str(config.get("general", {}).get("language", "en")).strip().lower()
+    if lang in ("en", "pt"):
+        return lang
+    if lang == "auto":
+        env_lang = (
+            os.environ.get("LC_ALL")
+            or os.environ.get("LC_MESSAGES")
+            or os.environ.get("LANG")
+            or ""
+        ).lower()
+        return "pt" if env_lang.startswith("pt") else "en"
+    return "en"
+
+
+def ui_string(key: str, lang: str) -> str:
+    table: dict[str, dict[str, str]] = {
+        "project_prompt": {
+            "en": "Project",
+            "pt": "Projeto",
+        },
+        "done_title": {
+            "en": "Done",
+            "pt": "Concluído",
+        },
+        "global_skill": {
+            "en": "Global skill",
+            "pt": "Skill global",
+        },
+    }
+    return table[key].get(lang, table[key]["en"])
+
+
+def build_help_entries(
+    config: dict[str, Any],
+    home_dir: Path | None = None,
+) -> list[tuple[str, str]]:
+    """Return list of (prefix_token, display_line) for the interactive help menu."""
+    lang = resolve_language(config)
+
+    builtin_rows: dict[str, list[tuple[str, str]]] = {
+        "en": [
+            ("p:", "p:       —  Open project (p: app)"),
+            ("t:", "t:       —  Interactive terminal"),
+            ("!", "!        —  Alias for t:"),
+            ("config", "config   —  Edit settings"),
+        ],
+        "pt": [
+            ("p:", "p:       —  Abrir projeto (p: app)"),
+            ("t:", "t:       —  Terminal interativo"),
+            ("!", "!        —  Atalho para t:"),
+            ("config", "config   —  Editar configurações"),
+        ],
+    }
+
+    entries: list[tuple[str, str]] = list(builtin_rows.get(lang, builtin_rows["en"]))
+
+    shortcuts = parse_shortcuts(config)
+    shortcut_commands: set[str] = set()
+    for sc in shortcuts:
+        shortcut_commands.add(sc.command.lstrip("/"))
+        prefix = f"{sc.key}:"
+        entries.append((prefix, f"{prefix:<8} —  {sc.description}"))
+
+    skill_label = ui_string("global_skill", lang)
+    for skill_name in discover_global_skills(config, home_dir=home_dir):
+        if skill_name in shortcut_commands:
+            continue
+        token = f"/{skill_name}"
+        entries.append((token, f"{token:<8} —  {skill_label}"))
+
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Command router (pure, side-effect-free for unit testing)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HelpAction:
+    pass
+
+
+@dataclass(frozen=True)
+class ConfigAction:
+    pass
+
+
+@dataclass(frozen=True)
+class ProjectAction:
+    query: str = ""
+    prompt: str = ""
+
+
+@dataclass(frozen=True)
+class RunAgyAction:
+    prompt: str
+    interactive: bool = False
+    workdir: Path | None = None
+
+
+Action = HelpAction | ConfigAction | ProjectAction | RunAgyAction
+
+_HELP_TRIGGERS = frozenset({"help", "/help", "!help", "?", "ajuda", "/ajuda", "!ajuda"})
+_CONFIG_TRIGGERS = frozenset(
+    {"config", "/config", "configs", "settings", "/settings", "prefs", "configurar", "/configurar"}
+)
+
+_BARE_PROJECT_RE = re.compile(
+    r"^(?:p|proj|project|projects|projeto|projetos)\s*:?\s*$"
+)
+_PREFIX_PROJECT_RE = re.compile(r"^(?:p|proj|project|projeto):(.*)$")
+
+# Explicit natural phrases containing the word "project" / "projeto"
+_EXPLICIT_NATURAL_PROJECT_RES = (
+    re.compile(
+        r"^(?:open|enter|go\s+to|work\s+on|continue|switch\s+to)\s+(?:the\s+)?project\s+(.+)$"
+    ),
+    re.compile(r"^project\s+(.+)$"),
+    re.compile(
+        r"^(?:(?:vamos|bora|quero|pode)\s+)?(?:trabalhar|mexer|focar|continuar)\s+"
+        r"(?:no|na|em|num|numa)\s+(?:o\s+)?projeto\s+(.+)$"
+    ),
+    re.compile(
+        r"^(?:(?:vamos|bora|quero|pode)\s+)?(?:abrir|abre|entrar|entra|ir)\s+"
+        r"(?:(?:no|na|para\s+o|para|pro|pra|o)\s+)?projeto\s+(.+)$"
+    ),
+    re.compile(r"^projeto\s+(.+)$"),
+)
+
+# Implicit natural phrases (ONLY routed if candidate matches an existing project)
+_IMPLICIT_NATURAL_PROJECT_RES = (
+    re.compile(r"^(?:work\s+on|open)\s+(.+)$"),
+    re.compile(r"^(?:vamos|bora|quero)\s+(?:trabalhar|mexer|focar)\s+(?:no|na|em)\s+(.+)$"),
+)
+
+
+def _split_project_and_prompt(raw_after_trigger: str, full_input: str) -> tuple[str, str]:
+    """Split `<project>: <prompt>` while preserving original casing of `<prompt>`."""
+    if ":" in raw_after_trigger:
+        proj_part = raw_after_trigger.split(":", 1)[0]
+        # Extract prompt from original input after the first colon following the project name
+        colon_idx = full_input.find(":")
+        prompt_part = full_input[colon_idx + 1 :].strip() if colon_idx != -1 else ""
+        return (clean_project_query(proj_part), prompt_part)
+    return (clean_project_query(raw_after_trigger), "")
+
+
+def route_input(
+    raw_input: str,
+    config: dict[str, Any],
+    projects: list[tuple[str, Path]],
+    default_workdir: Path | None = None,
+) -> Action | None:
+    """Route user input into a structured Action."""
+    text = raw_input.strip()
+    if not text:
+        return None
+
+    norm = normalize_text(text)
+
+    # 1. Help & Config triggers (EN & PT)
+    if norm in _HELP_TRIGGERS:
+        return HelpAction()
+
+    if norm in _CONFIG_TRIGGERS:
+        return ConfigAction()
+
+    # 2. Bare project picker trigger
+    if _BARE_PROJECT_RE.match(norm):
+        return ProjectAction(query="", prompt="")
+
+    # 3. Explicit project prefix: p:, proj:, project:, projeto:
+    if _PREFIX_PROJECT_RE.match(norm):
+        after_prefix = text.split(":", 1)[1].strip()
+        if ":" in after_prefix:
+            proj_part, prompt_part = after_prefix.split(":", 1)
+            return ProjectAction(
+                query=clean_project_query(proj_part),
+                prompt=prompt_part.strip(),
+            )
+        return ProjectAction(query=clean_project_query(after_prefix), prompt="")
+
+    # 4. Explicit natural-language project phrases (EN & PT)
+    for pattern in _EXPLICIT_NATURAL_PROJECT_RES:
+        match = pattern.match(norm)
+        if match:
+            query, prompt = _split_project_and_prompt(match.group(1), text)
+            return ProjectAction(query=query, prompt=prompt)
+
+    # 5. Implicit natural-language phrases (guarded: only if project exists)
+    for pattern in _IMPLICIT_NATURAL_PROJECT_RES:
+        match = pattern.match(norm)
+        if match:
+            candidate_raw = match.group(1)
+            candidate_name, prompt = _split_project_and_prompt(candidate_raw, text)
+            if candidate_name and find_project_matches(candidate_name, projects):
+                return ProjectAction(query=candidate_name, prompt=prompt)
+
+    # 6. Interactive terminal prefix: t: / !
+    interactive = False
+    remaining = text
+    if remaining.lower().startswith("t:"):
+        interactive = True
+        remaining = remaining[2:].strip()
+    elif remaining.startswith("!"):
+        interactive = True
+        remaining = remaining[1:].strip()
+
+    if not remaining:
+        return None
+
+    # 7. User-configured [shortcuts] (longest key first, case-insensitive)
+    prompt = remaining
+    rem_lower = remaining.lower()
+    for sc in parse_shortcuts(config):
+        prefix = f"{sc.key.lower()}:"
+        if rem_lower.startswith(prefix):
+            rest = remaining[len(prefix) :].strip()
+            prompt = f"{sc.command} {rest}".strip()
+            break
+
+    return RunAgyAction(
+        prompt=prompt,
+        interactive=interactive,
+        workdir=default_workdir,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Safe terminal & Antigravity CLI launching (shell=False always)
+# ---------------------------------------------------------------------------
+
+
+def resolve_agy_bin(config: dict[str, Any]) -> str:
+    configured = str(config.get("general", {}).get("agy_bin", "auto")).strip()
+    if configured and configured != "auto":
+        return str(expand_path(configured))
+    found = shutil.which("agy")
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / "agy"
+    return str(fallback)
+
+
+def build_terminal_argv(
+    terminal_setting: str,
+    workdir: Path,
+    child_argv: list[str],
+    which_fn: Any = shutil.which,
+    env: dict[str, str] | None = None,
+) -> list[str]:
+    """Build a safe argv list to spawn `child_argv` inside a terminal at `workdir`."""
+    environ = env if env is not None else os.environ
+    setting = terminal_setting.strip()
+
+    def _for_known(name: str, binary: str) -> list[str]:
+        if name == "wezterm":
+            return [binary, "start", "--cwd", str(workdir), "--", *child_argv]
+        if name == "cosmic-term":
+            return [binary, "-w", str(workdir), "--", *child_argv]
+        flags = KNOWN_TERMINAL_FLAGS[name]
+        return [binary, *flags, *child_argv]
+
+    if not setting or setting.lower() == "auto":
+        for name, _ in TERMINAL_CANDIDATES:
+            binary = which_fn(name)
+            if binary:
+                return _for_known(name, binary)
+        env_term = environ.get("TERMINAL", "").strip()
+        if env_term:
+            setting = env_term
+        else:
+            raise RuntimeError(
+                "No supported terminal found (tried cosmic-term, ghostty, kitty, foot, alacritty, wezterm, $TERMINAL)."
+            )
+
+    tokens = shlex.split(setting)
+    if not tokens:
+        raise RuntimeError("Empty terminal command configured.")
+
+    base_name = Path(tokens[0]).name
+    if len(tokens) == 1 and base_name in KNOWN_TERMINAL_FLAGS:
+        return _for_known(base_name, tokens[0])
+
+    if tokens[-1] in ("-e", "--"):
+        return [*tokens, *child_argv]
+    return [*tokens, "-e", *child_argv]
+
+
+_TUI_EDITORS = frozenset({"vi", "vim", "nvim", "nano", "hx", "helix", "micro", "joe", "pico", "kak"})
+_GUI_EDITOR_CANDIDATES = ("cosmic-edit", "gnome-text-editor", "kate", "gedit", "xdg-open")
+
+_STARTER_CONFIG_TOML = """\
+# agy-bar configuration
+# Unset [theme] fields automatically follow your live system theme.
+
+[general]
+effort = "low"
+prompt_icon = "✦"
+terminal = "auto"
+editor = "auto"
+language = "en" # "en" | "pt" | "auto"
+
+[projects]
+search_dirs = ["~/projects"]
+include_home_git_repos = false
+
+[shortcuts]
+# notes = { command = "/my-notes-skill", description = "Personal notes" }
+
+[theme]
+mode = "auto"
+background_opacity = 0.96
+# border_radius = 10
+# font = "IBM Plex Sans"
+"""
+
+
+def ensure_config_file(config_path: Path | None = None) -> Path:
+    """Return the user's config.toml path, creating a starter file if absent."""
+    path = config_path or (xdg_config_home() / "agy-bar" / "config.toml")
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        example = Path(__file__).resolve().parent / "config.example.toml"
+        if example.is_file():
+            path.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+        else:
+            path.write_text(_STARTER_CONFIG_TOML, encoding="utf-8")
+    return path
+
+
+def _is_tui_editor(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    name = Path(tokens[0]).name.lower()
+    if name in _TUI_EDITORS:
+        return True
+    if name == "emacs" and ("-nw" in tokens or "--no-window-system" in tokens):
+        return True
+    return False
+
+
+def build_editor_argv(
+    editor_setting: str,
+    target_file: Path,
+    terminal_setting: str = "auto",
+    which_fn: Any = shutil.which,
+    env: dict[str, str] | None = None,
+) -> list[str]:
+    """Build a safe argv list to open `target_file` in a GUI or terminal editor."""
+    environ = env if env is not None else os.environ
+    setting = editor_setting.strip()
+
+    def _wrap(tokens: list[str]) -> list[str]:
+        child = [*tokens, str(target_file)]
+        if _is_tui_editor(tokens):
+            return build_terminal_argv(
+                terminal_setting,
+                target_file.parent,
+                child,
+                which_fn=which_fn,
+                env=environ,
+            )
+        return child
+
+    if setting and setting.lower() != "auto":
+        tokens = shlex.split(setting)
+        if not tokens:
+            raise RuntimeError("Empty editor command configured.")
+        return _wrap(tokens)
+
+    visual = environ.get("VISUAL", "").strip()
+    if visual:
+        tokens = shlex.split(visual)
+        if tokens and (Path(tokens[0]).is_file() or which_fn(tokens[0])):
+            return _wrap(tokens)
+
+    for candidate in _GUI_EDITOR_CANDIDATES:
+        binary = which_fn(candidate)
+        if binary:
+            return [binary, str(target_file)]
+
+    editor_env = environ.get("EDITOR", "").strip()
+    if editor_env:
+        tokens = shlex.split(editor_env)
+        if tokens and (Path(tokens[0]).is_file() or which_fn(tokens[0])):
+            return _wrap(tokens)
+
+    for fallback in ("nano", "vi"):
+        binary = which_fn(fallback)
+        if binary:
+            return _wrap([binary])
+
+    raise RuntimeError("No text editor found. Set `editor` under [general] in config.toml.")
+
+
+def spawn_detached(argv: list[str], workdir: Path) -> None:
+    subprocess.Popen(
+        argv,
+        cwd=str(workdir),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def run_agy_background(
+    agy_bin: str,
+    effort: str,
+    prompt: str,
+    workdir: Path,
+    notify: bool,
+    done_title: str,
+) -> None:
+    """Spawn a detached helper child that runs `agy -p` and sends a notification on exit."""
+    # Fork a tiny detached child so the launcher returns immediately with 0 MB idle RAM
+    pid = os.fork()
+    if pid > 0:
+        return
+    try:
+        os.setsid()
+        devnull = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        if devnull > 2:
+            os.close(devnull)
+
+        proc = subprocess.run(
+            [agy_bin, "--effort", effort, "-p", prompt],
+            cwd=str(workdir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if notify:
+            output = (proc.stdout or proc.stderr or "").strip()
+            send_notification(done_title, output or "Completed.")
+    except Exception:
+        pass
+    finally:
+        os._exit(0)
+
+
+# ---------------------------------------------------------------------------
+# PID toggle guard & Fuzzel invocation
+# ---------------------------------------------------------------------------
+
+_ACTIVE_FUZZEL_PROC: subprocess.Popen[str] | None = None
+
+
+def _pid_file_path() -> Path:
+    runtime = xdg_runtime_dir()
+    if runtime == Path(tempfile.gettempdir()):
+        return runtime / f"agy-bar-{os.getuid()}.pid"
+    return runtime / "agy-bar.pid"
+
+
+def _is_agy_bar_pid(pid: int) -> bool:
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if not cmdline_path.is_file():
+        return False
+    try:
+        raw = cmdline_path.read_bytes().decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "agy-bar" in raw or "agy_bar" in raw
+
+
+def acquire_toggle_guard(pid_file: Path | None = None) -> bool:
+    """Ensure single active instance; if already running, terminate it and return False (toggle)."""
+    path = pid_file or _pid_file_path()
+    if path.is_file():
+        try:
+            existing_pid = int(path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            existing_pid = -1
+        if existing_pid > 0 and existing_pid != os.getpid() and _is_agy_bar_pid(existing_pid):
+            try:
+                os.kill(existing_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+            return False
+
+    try:
+        path.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+    my_pid = os.getpid()
+
+    def _cleanup() -> None:
+        try:
+            if path.is_file() and path.read_text(encoding="utf-8").strip() == str(my_pid):
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        global _ACTIVE_FUZZEL_PROC
+        if _ACTIVE_FUZZEL_PROC is not None and _ACTIVE_FUZZEL_PROC.poll() is None:
+            try:
+                _ACTIVE_FUZZEL_PROC.terminate()
+            except OSError:
+                pass
+        _cleanup()
+        raise SystemExit(0)
+
+    atexit.register(_cleanup)
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    return True
+
+
+def run_fuzzel(
+    ini_path: Path,
+    *,
+    lines: int = 0,
+    prompt: str | None = None,
+    search: str | None = None,
+    stdin_text: str = "",
+) -> str | None:
+    """Run fuzzel in dmenu mode with the isolated config and return selected/entered line."""
+    global _ACTIVE_FUZZEL_PROC
+    fuzzel_bin = shutil.which("fuzzel")
+    if not fuzzel_bin:
+        msg = "fuzzel is not installed. Install it via your package manager."
+        print(f"agy-bar: error: {msg}", file=sys.stderr)
+        send_notification("agy-bar", msg)
+        return None
+
+    cmd = [fuzzel_bin, "--config", str(ini_path), "--dmenu", f"--lines={lines}"]
+    if prompt is not None:
+        cmd.append(f"--prompt={prompt}")
+    if search:
+        cmd.append(f"--search={search}")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _ACTIVE_FUZZEL_PROC = proc
+    try:
+        stdout, _ = proc.communicate(stdin_text)
+    finally:
+        _ACTIVE_FUZZEL_PROC = None
+
+    if proc.returncode != 0:
+        return None
+    result = stdout.strip()
+    return result if result else None
+
+
+# ---------------------------------------------------------------------------
+# Interactive UI flows (Help & Project Picker)
+# ---------------------------------------------------------------------------
+
+
+def run_help_flow(
+    ini_path: Path,
+    config: dict[str, Any],
+    prompt_icon: str,
+) -> str | None:
+    entries = build_help_entries(config)
+    menu_text = "\n".join(display for _, display in entries)
+    icon_prefix = f"{prompt_icon}    " if prompt_icon else ""
+    picked = run_fuzzel(
+        ini_path,
+        lines=min(12, max(4, len(entries))),
+        prompt=icon_prefix,
+        stdin_text=menu_text,
+    )
+    if not picked:
+        return None
+
+    selected_token: str | None = None
+    for token, display in entries:
+        if picked == display:
+            selected_token = token
+            break
+    if selected_token is None:
+        selected_token = picked.split()[0]
+
+    if selected_token in ("p:", "config"):
+        return selected_token
+
+    rest = run_fuzzel(
+        ini_path,
+        lines=0,
+        prompt=f"{icon_prefix}{selected_token} ",
+        stdin_text="",
+    )
+    if not rest:
+        return None
+    return f"{selected_token} {rest}"
+
+
+def open_project_flow(
+    action: ProjectAction,
+    ini_path: Path,
+    config: dict[str, Any],
+    projects: list[tuple[str, Path]],
+    prompt_icon: str,
+) -> None:
+    target: Path | None = None
+    query = action.query
+
+    # Direct existing directory path (e.g. `p: ~/projects/my-app` or `/tmp/demo`)
+    if query:
+        direct = expand_path(query)
+        if direct.is_dir():
+            target = direct
+
+    candidates = projects
+    if target is None and query:
+        matches = find_project_matches(query, projects)
+        if len(matches) == 1:
+            target = matches[0][1]
+        elif len(matches) > 1:
+            candidates = matches
+
+    if target is None:
+        home = Path.home()
+        menu_lines: list[str] = []
+        line_to_path: dict[str, Path] = {}
+        for pname, ppath in candidates:
+            try:
+                rel = ppath.relative_to(home)
+                short = f"~/{rel}"
+            except ValueError:
+                short = str(ppath)
+            line = f"{pname}  —  {short}"
+            menu_lines.append(line)
+            line_to_path[line] = ppath
+
+        lang = resolve_language(config)
+        label = ui_string("project_prompt", lang)
+        icon_prefix = f"{prompt_icon}    " if prompt_icon else ""
+        prompt_str = (
+            f"{icon_prefix}{label} ({query}): " if query else f"{icon_prefix}{label}: "
+        )
+        picked = run_fuzzel(
+            ini_path,
+            lines=min(10, max(1, len(menu_lines))),
+            prompt=prompt_str,
+            search=query if (query and candidates is projects) else None,
+            stdin_text="\n".join(menu_lines),
+        )
+        if not picked:
+            return
+        target = line_to_path.get(picked)
+        if target is None and "  —  " in picked:
+            target = expand_path(picked.rsplit("  —  ", 1)[1])
+
+    if target is None or not target.is_dir():
+        return
+
+    agy_bin = resolve_agy_bin(config)
+    effort = str(config.get("general", {}).get("effort", "low"))
+    terminal = str(config.get("general", {}).get("terminal", "auto"))
+
+    if action.prompt:
+        child = [agy_bin, "--effort", effort, "-i", action.prompt]
+    else:
+        child = [agy_bin]
+
+    argv = build_terminal_argv(terminal, target, child)
+    spawn_detached(argv, target)
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    if "--version" in args or "-V" in args:
+        print(f"agy-bar {__version__}")
+        return 0
+
+    config = load_config()
+    theme = resolve_theme(config)
+    ini_content = render_fuzzel_ini(theme)
+
+    if "--print-fuzzel-config" in args:
+        print(ini_content, end="")
+        return 0
+
+    if not acquire_toggle_guard():
+        return 0
+
+    # Ensure ~/.local/bin and ~/bin are searchable for agy / terminals
+    extra_bins = [str(Path.home() / ".local" / "bin"), str(Path.home() / "bin")]
+    os.environ["PATH"] = ":".join([*extra_bins, os.environ.get("PATH", "")])
+
+    ini_path = write_fuzzel_ini(ini_content)
+    prompt_icon = str(config.get("general", {}).get("prompt_icon", "✦"))
+
+    default_workdir_raw = args[0] if args and not args[0].startswith("-") else str(
+        config.get("general", {}).get("default_workdir", "~")
+    )
+    default_workdir = expand_path(default_workdir_raw)
+    if not default_workdir.is_dir():
+        default_workdir = Path.home()
+
+    raw_input = run_fuzzel(ini_path, lines=0, stdin_text="")
+    if not raw_input:
+        return 0
+
+    projects = discover_projects(config)
+    action = route_input(raw_input, config, projects, default_workdir=default_workdir)
+    if isinstance(action, HelpAction):
+        picked_cmd = run_help_flow(ini_path, config, prompt_icon)
+        if not picked_cmd:
+            return 0
+        action = route_input(picked_cmd, config, projects, default_workdir=default_workdir)
+
+    if action is None:
+        return 0
+
+    if isinstance(action, ConfigAction):
+        cfg_file = ensure_config_file()
+        editor = str(config.get("general", {}).get("editor", "auto"))
+        terminal = str(config.get("general", {}).get("terminal", "auto"))
+        try:
+            editor_argv = build_editor_argv(editor, cfg_file, terminal_setting=terminal)
+            spawn_detached(editor_argv, cfg_file.parent)
+        except RuntimeError as exc:
+            print(f"agy-bar: error: {exc}", file=sys.stderr)
+            send_notification("agy-bar", str(exc))
+            return 1
+        return 0
+
+    if isinstance(action, ProjectAction):
+        open_project_flow(action, ini_path, config, projects, prompt_icon)
+        return 0
+
+    if isinstance(action, RunAgyAction):
+        agy_bin = resolve_agy_bin(config)
+        effort = str(config.get("general", {}).get("effort", "low"))
+        workdir = action.workdir or default_workdir
+
+        if action.interactive:
+            terminal = str(config.get("general", {}).get("terminal", "auto"))
+            child = [agy_bin, "--effort", effort, "-i", action.prompt]
+            try:
+                term_argv = build_terminal_argv(terminal, workdir, child)
+                spawn_detached(term_argv, workdir)
+            except RuntimeError as exc:
+                print(f"agy-bar: error: {exc}", file=sys.stderr)
+                send_notification("agy-bar", str(exc))
+                return 1
+            return 0
+
+        lang = resolve_language(config)
+        notify = bool(config.get("general", {}).get("notify", True))
+        run_agy_background(
+            agy_bin=agy_bin,
+            effort=effort,
+            prompt=action.prompt,
+            workdir=workdir,
+            notify=notify,
+            done_title=ui_string("done_title", lang),
+        )
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

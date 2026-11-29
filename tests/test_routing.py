@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import agy_bar
+
+
+class TestRoutingAndHelp(unittest.TestCase):
+    def setUp(self) -> None:
+        self.projects = [
+            ("alpha-app", Path("/tmp/projects/alpha-app")),
+            ("beta-tools", Path("/tmp/projects/beta-tools")),
+        ]
+        self.config = agy_bar._deep_merge(
+            agy_bar.DEFAULT_CONFIG,
+            {
+                "shortcuts": {
+                    "doc": "/docs-helper",
+                    "docs": {
+                        "command": "/full-docs",
+                        "description": "Search project documentation",
+                    },
+                }
+            },
+        )
+
+    def test_help_triggers_en_and_pt(self) -> None:
+        for trigger in ("help", "HELP", "/help", "!help", "?", "ajuda", "/ajuda", "!ajuda"):
+            action = agy_bar.route_input(trigger, self.config, self.projects)
+            self.assertIsInstance(action, agy_bar.HelpAction, f"Failed for {trigger!r}")
+
+    def test_config_triggers_en_and_pt(self) -> None:
+        for trigger in ("config", "/config", "configs", "settings", "/settings", "prefs", "configurar", "/configurar"):
+            action = agy_bar.route_input(trigger, self.config, self.projects)
+            self.assertIsInstance(action, agy_bar.ConfigAction, f"Failed for {trigger!r}")
+
+    def test_help_entries_selectable_language_en_pt_and_auto(self) -> None:
+        # Default is English only and compact enough for the 56-char bar
+        default_entries = agy_bar.build_help_entries(self.config, home_dir=Path("/nonexistent"))
+        joined_en = "\n".join(line for _, line in default_entries)
+        self.assertIn("Open project", joined_en)
+        self.assertIn("Edit settings", joined_en)
+        self.assertNotIn("Abrir projeto", joined_en)
+        self.assertIn("docs:", joined_en)
+        self.assertIn("Search project documentation", joined_en)
+        for _, line in default_entries[:4]:
+            self.assertLessEqual(len(line), 44, f"Help entry too wide: {line!r}")
+
+        # Portuguese selected explicitly
+        pt_cfg = agy_bar._deep_merge(self.config, {"general": {"language": "pt"}})
+        pt_entries = agy_bar.build_help_entries(pt_cfg, home_dir=Path("/nonexistent"))
+        joined_pt = "\n".join(line for _, line in pt_entries)
+        self.assertIn("Abrir projeto", joined_pt)
+        self.assertIn("Editar configurações", joined_pt)
+        self.assertNotIn("Open project", joined_pt)
+        for _, line in pt_entries[:4]:
+            self.assertLessEqual(len(line), 44, f"Help entry too wide: {line!r}")
+
+        # Auto follows LANG
+        auto_cfg = agy_bar._deep_merge(self.config, {"general": {"language": "auto"}})
+        with mock.patch.dict(os.environ, {"LANG": "pt_BR.UTF-8"}, clear=False):
+            self.assertEqual(agy_bar.resolve_language(auto_cfg), "pt")
+        with mock.patch.dict(os.environ, {"LANG": "en_US.UTF-8", "LC_ALL": "", "LC_MESSAGES": ""}, clear=False):
+            self.assertEqual(agy_bar.resolve_language(auto_cfg), "en")
+
+    def test_editor_argv_gui_and_tui(self) -> None:
+        cfg_file = Path("/tmp/agy-bar/config.toml")
+        # Auto prefers GUI editor (cosmic-edit) over default TUI $EDITOR
+        argv_gui = agy_bar.build_editor_argv(
+            "auto",
+            cfg_file,
+            which_fn=lambda name: "/usr/bin/cosmic-edit" if name == "cosmic-edit" else None,
+            env={"EDITOR": "/usr/bin/nano"},
+        )
+        self.assertEqual(argv_gui, ["/usr/bin/cosmic-edit", str(cfg_file)])
+
+        # Explicit TUI editor wraps in terminal
+        argv_tui = agy_bar.build_editor_argv(
+            "nvim",
+            cfg_file,
+            terminal_setting="cosmic-term",
+            which_fn=lambda name: "/usr/bin/cosmic-term" if name == "cosmic-term" else None,
+            env={},
+        )
+        self.assertEqual(
+            argv_tui,
+            ["cosmic-term", "-w", str(cfg_file.parent), "--", "nvim", str(cfg_file)],
+        )
+
+        # Explicit GUI editor spawns directly
+        argv_code = agy_bar.build_editor_argv("code --reuse-window", cfg_file, env={})
+        self.assertEqual(argv_code, ["code", "--reuse-window", str(cfg_file)])
+
+    def test_explicit_project_prefixes(self) -> None:
+        self.assertEqual(
+            agy_bar.route_input("p:", self.config, self.projects),
+            agy_bar.ProjectAction(query="", prompt=""),
+        )
+        self.assertEqual(
+            agy_bar.route_input("projects", self.config, self.projects),
+            agy_bar.ProjectAction(query="", prompt=""),
+        )
+        self.assertEqual(
+            agy_bar.route_input("p: alpha-app: Fix Build Errors", self.config, self.projects),
+            agy_bar.ProjectAction(query="alpha-app", prompt="Fix Build Errors"),
+        )
+
+    def test_english_natural_phrases_and_hijack_prevention(self) -> None:
+        self.assertEqual(
+            agy_bar.route_input("open project alpha-app: Add Tests", self.config, self.projects),
+            agy_bar.ProjectAction(query="alpha-app", prompt="Add Tests"),
+        )
+        # Known project matches `work on <name>`
+        self.assertEqual(
+            agy_bar.route_input("work on alpha-app: Refactor parser", self.config, self.projects),
+            agy_bar.ProjectAction(query="alpha-app", prompt="Refactor parser"),
+        )
+        # Non-project phrase MUST NOT be hijacked
+        normal = agy_bar.route_input("work on a regex for nginx logs", self.config, self.projects)
+        self.assertEqual(
+            normal,
+            agy_bar.RunAgyAction(prompt="work on a regex for nginx logs", interactive=False),
+        )
+
+    def test_portuguese_natural_phrases_and_hijack_prevention(self) -> None:
+        self.assertEqual(
+            agy_bar.route_input("vamos trabalhar no projeto alpha-app: revisar bugs", self.config, self.projects),
+            agy_bar.ProjectAction(query="alpha-app", prompt="revisar bugs"),
+        )
+        self.assertEqual(
+            agy_bar.route_input("abrir projeto beta-tools", self.config, self.projects),
+            agy_bar.ProjectAction(query="beta-tools", prompt=""),
+        )
+        # Non-project PT prompt falls through to agy
+        normal = agy_bar.route_input("quero trabalhar em um resumo de fisica", self.config, self.projects)
+        self.assertEqual(
+            normal,
+            agy_bar.RunAgyAction(prompt="quero trabalhar em um resumo de fisica", interactive=False),
+        )
+
+    def test_interactive_and_shortcut_composition(self) -> None:
+        # Longest shortcut key (`docs:` vs `doc:`) wins
+        act = agy_bar.route_input("t: docs: explain theme sync", self.config, self.projects)
+        self.assertEqual(
+            act,
+            agy_bar.RunAgyAction(prompt="/full-docs explain theme sync", interactive=True),
+        )
+        bang = agy_bar.route_input("!doc: quick lookup", self.config, self.projects)
+        self.assertEqual(
+            bang,
+            agy_bar.RunAgyAction(prompt="/docs-helper quick lookup", interactive=True),
+        )
+
+    def test_terminal_argv_builder(self) -> None:
+        workdir = Path("/tmp/demo dir")
+        child = ["/usr/bin/agy", "--effort", "low", "-i", "fix $(rm -rf /)"]
+
+        argv_cosmic = agy_bar.build_terminal_argv(
+            "auto",
+            workdir,
+            child,
+            which_fn=lambda name: "/usr/bin/cosmic-term" if name == "cosmic-term" else None,
+        )
+        self.assertEqual(argv_cosmic, ["/usr/bin/cosmic-term", "-w", str(workdir), "--", *child])
+
+        argv_wez = agy_bar.build_terminal_argv(
+            "wezterm",
+            workdir,
+            child,
+        )
+        self.assertEqual(argv_wez, ["wezterm", "start", "--cwd", str(workdir), "--", *child])
+
+        argv_custom = agy_bar.build_terminal_argv("kitty --single-instance", workdir, child)
+        self.assertEqual(argv_custom, ["kitty", "--single-instance", "-e", *child])
+
+    def test_project_discovery_depth_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "projects" / "app-one").mkdir(parents=True)
+            (home / "projects" / ".hidden").mkdir(parents=True)
+            (home / "notes").mkdir(parents=True)
+            (home / "my-repo" / ".git").mkdir(parents=True)
+            (home / ".secret-repo" / ".git").mkdir(parents=True)
+
+            cfg = agy_bar._deep_merge(
+                agy_bar.DEFAULT_CONFIG,
+                {
+                    "projects": {
+                        "search_dirs": ["~/projects"],
+                        "extra_dirs": ["~/notes"],
+                        "include_home_git_repos": True,
+                    }
+                },
+            )
+            found = agy_bar.discover_projects(cfg, home_dir=home)
+            names = [name for name, _ in found]
+            self.assertEqual(names, ["app-one", "my-repo", "notes"])
+
+
+if __name__ == "__main__":
+    unittest.main()

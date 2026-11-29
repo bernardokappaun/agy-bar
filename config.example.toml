@@ -1,0 +1,92 @@
+# agy-bar configuration
+# Location: ~/.config/agy-bar/config.toml (or $XDG_CONFIG_HOME/agy-bar/config.toml)
+#
+# All settings are optional. Unset [theme] fields automatically follow your
+# live system theme (COSMIC Desktop colors, corner roundness, and font).
+
+[general]
+# Reasoning effort passed to `agy --effort <level>` (low | medium | high | xhigh | max)
+effort = "low"
+
+# Leading icon shown in the launcher bar
+prompt_icon = "✦"
+
+# Terminal emulator for interactive commands (`t:`, `!`, `p:`).
+# "auto" checks: cosmic-term, ghostty, kitty, foot, alacritty, wezterm, $TERMINAL.
+# You can also provide an explicit command prefix, e.g. "ghostty -e" or "kitty --".
+terminal = "auto"
+
+# Editor opened by the `config` / `settings` bar command.
+# "auto" checks $VISUAL, cosmic-edit, gnome-text-editor, kate, gedit, xdg-open, $EDITOR.
+# Terminal editors (nvim, vim, nano, hx, micro) are launched inside `terminal`.
+editor = "auto"
+
+# Default working directory when no CLI directory argument is passed
+default_workdir = "~"
+
+# Help menu & UI label language:
+# - "en":   English (default)
+# - "pt":   Portuguese
+# - "auto": follows system $LANG / $LC_MESSAGES
+language = "en"
+
+# Antigravity CLI binary ("auto" searches $PATH and ~/.local/bin/agy)
+agy_bin = "auto"
+
+# Send desktop notifications via `notify-send` when background prompts finish
+notify = true
+
+# Auto-list global skills from ~/.gemini/config/skills/*/SKILL.md in the help menu
+discover_skills = true
+
+[projects]
+# Parent directories whose immediate subdirectories are listed as projects
+search_dirs = ["~/projects"]
+
+# Optional standalone directories to include directly as projects
+# extra_dirs = ["~/notes", "~/writing"]
+
+# Also include depth-1 git repositories directly inside $HOME (~/*/.git)
+include_home_git_repos = false
+
+[shortcuts]
+# Optional user-defined `<prefix>:` -> skill or prompt prefix mappings.
+# Supports either a plain string or a table with a custom help description:
+#
+# notes = "/my-notes-skill"
+# docs = { command = "/tech-docs", description = "Search and update docs" }
+
+[theme]
+# "auto" tracks your live desktop theme (COSMIC Dark/Light, colors, radius, font).
+# Force "dark" or "light" to pin a specific variant while still syncing COSMIC colors.
+mode = "auto"
+
+# Background opacity (0.0 - 1.0). Applied to the resolved background color
+# unless `background` below explicitly includes an 8-digit alpha channel.
+background_opacity = 0.96
+
+# Uncomment ANY field below to manually override just that property.
+# Omitted fields continue following your system theme automatically.
+#
+# background = "#1b1b1b"         # supports #RRGGBB or #RRGGBBAA
+# text = "#e7e7e7"
+# prompt = "#e7e7e7"
+# input = "#e7e7e7"
+# accent = "#63d0df"             # alias for `match` (highlight color)
+# selection = "#262626"
+# selection_text = "#e7e7e7"
+# border = "#2e2e2e"             # omit to sync divider / COSMIC active_hint
+# border_width = 1               # omit to sync with COSMIC active_hint
+# border_radius = 10             # omit to sync with COSMIC corner_radii
+# font = "IBM Plex Sans"         # omit to sync with COSMIC interface_font
+# font_size = 10.5
+# symbol_font = "Noto Sans Symbols 2"
+# width = 56
+# anchor = "top"
+# y_margin = 10
+# horizontal_pad = 14            # omit to sync with COSMIC interface_density
+# vertical_pad = 8               # omit to sync with COSMIC interface_density
+# inner_pad = 0
+#
+# Power-user escape hatch: include an extra fuzzel.ini snippet
+# fuzzel_include = "~/.config/agy-bar/fuzzel-extra.ini"
