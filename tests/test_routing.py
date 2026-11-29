@@ -205,6 +205,32 @@ class TestRoutingAndHelp(unittest.TestCase):
             agy_bar.RunAgyAction(prompt="", interactive=True),
         )
 
+    def test_typo_suggestions_and_false_positive_safety(self) -> None:
+        # Obvious built-in typos are caught
+        self.assertEqual(agy_bar.suggest_typo_correction("cofig", self.config), "config")
+        self.assertEqual(agy_bar.suggest_typo_correction("hlep", self.config), "help")
+        self.assertEqual(agy_bar.suggest_typo_correction("ajdua", self.config), "ajuda")
+        self.assertEqual(agy_bar.suggest_typo_correction("proejtos", self.config), "projetos")
+
+        # Unknown prefix typos (including doubled single-letter prefixes & custom shortcuts)
+        self.assertEqual(agy_bar.suggest_typo_correction("pp: alpha-app", self.config), "p: alpha-app")
+        self.assertEqual(agy_bar.suggest_typo_correction("cc: follow up", self.config), "c: follow up")
+        self.assertEqual(agy_bar.suggest_typo_correction("docss: query", self.config), "docs: query")
+
+        # Normal prompts, greetings, and URLs MUST NOT trigger typo confirmation
+        for safe_input in (
+            "hello",
+            "hi",
+            "explain python decorators",
+            "https://github.com/bernardokappaun/agy-bar",
+            "note: remember to buy coffee",
+            "docs: valid shortcut",
+        ):
+            self.assertIsNone(
+                agy_bar.suggest_typo_correction(safe_input, self.config),
+                f"False positive typo suggestion for {safe_input!r}",
+            )
+
     def test_terminal_argv_builder(self) -> None:
         workdir = Path("/tmp/demo dir")
         child = ["/usr/bin/agy", "--effort", "low", "-i", "fix $(rm -rf /)"]

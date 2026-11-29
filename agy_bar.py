@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import atexit
 from dataclasses import dataclass
+import difflib
 import os
 from pathlib import Path
 import re
@@ -1027,6 +1028,14 @@ def ui_string(key: str, lang: str) -> str:
             "en": "Global skill",
             "pt": "Skill global",
         },
+        "did_you_mean": {
+            "en": "Did you mean",
+            "pt": "Você quis dizer",
+        },
+        "send_anyway": {
+            "en": "Send to agy",
+            "pt": "Enviar ao agy",
+        },
     }
     return table[key].get(lang, table[key]["en"])
 
@@ -1222,6 +1231,63 @@ def _split_project_and_prompt(raw_after_trigger: str, full_input: str) -> tuple[
         prompt_part = full_input[colon_idx + 1 :].strip() if colon_idx != -1 else ""
         return (clean_project_query(proj_part), prompt_part)
     return (clean_project_query(raw_after_trigger), "")
+
+
+_SINGLE_WORD_COMMANDS = (
+    "help",
+    "ajuda",
+    "config",
+    "configs",
+    "configurar",
+    "settings",
+    "projects",
+    "projetos",
+    "continue",
+    "continuar",
+    "resume",
+    "retomar",
+    "commands",
+    "comandos",
+    "shortcuts",
+    "atalhos",
+)
+
+_UNKNOWN_PREFIX_RE = re.compile(r"^([A-Za-z]{1,12}):(.*)$")
+
+
+def suggest_typo_correction(raw_input: str, config: dict[str, Any]) -> str | None:
+    """Suggest a correction for obvious command or shortcut-prefix typos, else None."""
+    text = raw_input.strip()
+    if not text:
+        return None
+
+    # 1. Unknown short prefix with `:` (e.g. `pp: app`, `biib: query`), skipping URLs
+    prefix_match = _UNKNOWN_PREFIX_RE.match(text)
+    if prefix_match:
+        raw_prefix = prefix_match.group(1)
+        rest = prefix_match.group(2)
+        if rest.startswith("//"):
+            return None
+        prefix_lower = raw_prefix.lower()
+        known_prefixes = {"p", "proj", "project", "projeto", "repo", "repositorio", "c", "t"}
+        known_prefixes.update(sc.key.lower() for sc in parse_shortcuts(config))
+        if prefix_lower not in known_prefixes:
+            # Handle doubled single-letter typos like `pp:`, `cc:`, `tt:`
+            if len(prefix_lower) == 2 and prefix_lower[0] == prefix_lower[1] and prefix_lower[0] in ("p", "c", "t"):
+                return f"{prefix_lower[0]}:{rest}"
+            matches = difflib.get_close_matches(prefix_lower, sorted(known_prefixes), n=1, cutoff=0.72)
+            if matches:
+                return f"{matches[0]}:{rest}"
+        return None
+
+    # 2. Single-word typo of a built-in command (e.g. `cofig`, `hlep`, `ajdua`)
+    norm = normalize_text(text)
+    if " " not in norm and ":" not in norm and len(norm) >= 3:
+        matches = difflib.get_close_matches(norm, _SINGLE_WORD_COMMANDS, n=1, cutoff=0.75)
+        if matches and matches[0] != norm:
+            return matches[0]
+
+    return None
 
 
 def _expand_shortcut(text: str, config: dict[str, Any]) -> str:
@@ -1654,6 +1720,36 @@ def run_fuzzel(
 # ---------------------------------------------------------------------------
 
 
+def run_typo_confirm_flow(
+    ini_path: Path,
+    raw_input: str,
+    suggested: str,
+    config: dict[str, Any],
+    prompt_icon: str,
+) -> str | None:
+    """Ask user whether to use a typo suggestion or send original input to agy."""
+    lang = resolve_language(config)
+    dym = ui_string("did_you_mean", lang)
+    send_lbl = ui_string("send_anyway", lang)
+    short_raw = raw_input if len(raw_input) <= 24 else f"{raw_input[:21]}..."
+
+    opt_suggest = f"{dym}: {suggested}"
+    opt_original = f'{send_lbl}: "{short_raw}"'
+    icon_prefix = f"{prompt_icon}    " if prompt_icon else ""
+
+    picked = run_fuzzel(
+        ini_path,
+        lines=2,
+        prompt=icon_prefix,
+        stdin_text=f"{opt_suggest}\n{opt_original}",
+    )
+    if picked == opt_suggest:
+        return suggested
+    if picked == opt_original:
+        return raw_input
+    return None
+
+
 def run_help_flow(
     ini_path: Path,
     config: dict[str, Any],
@@ -1809,6 +1905,16 @@ def main(argv: list[str] | None = None) -> int:
 
     projects = discover_projects(config)
     action = route_input(raw_input, config, projects, default_workdir=default_workdir)
+
+    if isinstance(action, RunAgyAction):
+        suggested = suggest_typo_correction(raw_input, config)
+        if suggested:
+            confirmed = run_typo_confirm_flow(ini_path, raw_input, suggested, config, prompt_icon)
+            if not confirmed:
+                return 0
+            if confirmed != raw_input:
+                action = route_input(confirmed, config, projects, default_workdir=default_workdir)
+
     if isinstance(action, HelpAction):
         picked_cmd = run_help_flow(ini_path, config, prompt_icon)
         if not picked_cmd:
