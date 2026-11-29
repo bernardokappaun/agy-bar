@@ -9,14 +9,14 @@
 effort = "low"
 
 # Default execution mode for plain prompts:
-# - "background": runs `agy -p` silently with a desktop notification (use `>` for terminal)
-# - "interactive": opens `agy -i` in your terminal (use `b:` for background)
-default_mode = "background"
+# - "interactive": opens `agy -i` in your terminal (use `>` to run in background)
+# - "background":  runs `agy -p` silently with a desktop notification (use `t:` for terminal)
+default_mode = "interactive"
 
 # Leading icon shown in the launcher bar
 prompt_icon = "✦"
 
-# Terminal emulator for interactive commands (`>`, `p:`, `c:`).
+# Terminal emulator for interactive commands (default prompts, `t:`, `p:`, `c:`).
 # "auto" checks: cosmic-term, ghostty, kitty, foot, alacritty, wezterm, $TERMINAL.
 # You can also provide an explicit command prefix, e.g. "ghostty -e" or "kitty --".
 terminal = "auto"

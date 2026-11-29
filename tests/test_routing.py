@@ -42,7 +42,7 @@ class TestRoutingAndHelp(unittest.TestCase):
         # Default is English only and compact enough for the 56-char bar
         default_entries = agy_bar.build_help_entries(self.config, home_dir=Path("/nonexistent"))
         joined_en = "\n".join(line for _, line in default_entries)
-        self.assertIn(">        —  Interactive terminal", joined_en)
+        self.assertIn(">        —  Run in background", joined_en)
         self.assertIn("Open project", joined_en)
         self.assertIn("Continue last chat", joined_en)
         self.assertIn("Edit settings", joined_en)
@@ -56,6 +56,7 @@ class TestRoutingAndHelp(unittest.TestCase):
         pt_cfg = agy_bar._deep_merge(self.config, {"general": {"language": "pt"}})
         pt_entries = agy_bar.build_help_entries(pt_cfg, home_dir=Path("/nonexistent"))
         joined_pt = "\n".join(line for _, line in pt_entries)
+        self.assertIn(">        —  Rodar em segundo plano", joined_pt)
         self.assertIn("Abrir projeto", joined_pt)
         self.assertIn("Continuar última conversa", joined_pt)
         self.assertIn("Editar configurações", joined_pt)
@@ -122,11 +123,11 @@ class TestRoutingAndHelp(unittest.TestCase):
             agy_bar.route_input("work on alpha-app: Refactor parser", self.config, self.projects),
             agy_bar.ProjectAction(query="alpha-app", prompt="Refactor parser"),
         )
-        # Non-project phrase MUST NOT be hijacked
+        # Non-project phrase MUST NOT be hijacked (defaults to interactive terminal)
         normal = agy_bar.route_input("work on a regex for nginx logs", self.config, self.projects)
         self.assertEqual(
             normal,
-            agy_bar.RunAgyAction(prompt="work on a regex for nginx logs", interactive=False),
+            agy_bar.RunAgyAction(prompt="work on a regex for nginx logs", interactive=True),
         )
 
     def test_portuguese_natural_phrases_and_hijack_prevention(self) -> None:
@@ -142,21 +143,23 @@ class TestRoutingAndHelp(unittest.TestCase):
         normal = agy_bar.route_input("quero trabalhar em um resumo de fisica", self.config, self.projects)
         self.assertEqual(
             normal,
-            agy_bar.RunAgyAction(prompt="quero trabalhar em um resumo de fisica", interactive=False),
+            agy_bar.RunAgyAction(prompt="quero trabalhar em um resumo de fisica", interactive=True),
         )
 
     def test_interactive_continue_default_mode_and_shortcuts(self) -> None:
-        # `>` forces interactive terminal & longest shortcut key (`docs:` vs `doc:`) wins
-        act = agy_bar.route_input("> docs: explain theme sync", self.config, self.projects)
+        # Default plain prompt opens interactive terminal & longest shortcut key (`docs:` vs `doc:`) wins
+        act = agy_bar.route_input("docs: explain theme sync", self.config, self.projects)
         self.assertEqual(
             act,
             agy_bar.RunAgyAction(prompt="/full-docs explain theme sync", interactive=True),
         )
-        # Bare `>` opens interactive agy directly
+        # `>` forces background mode
+        bg_act = agy_bar.route_input("> docs: explain theme sync", self.config, self.projects)
         self.assertEqual(
-            agy_bar.route_input(">", self.config, self.projects),
-            agy_bar.RunAgyAction(prompt="", interactive=True),
+            bg_act,
+            agy_bar.RunAgyAction(prompt="/full-docs explain theme sync", interactive=False),
         )
+        self.assertIsNone(agy_bar.route_input(">", self.config, self.projects))
         # Continue last chat (`c`, `c:`, `c: prompt`)
         for trigger in ("c", "C", "c:", "continue", "continuar"):
             self.assertEqual(
@@ -167,15 +170,19 @@ class TestRoutingAndHelp(unittest.TestCase):
             agy_bar.route_input("c: doc: follow up", self.config, self.projects),
             agy_bar.ContinueAction(prompt="/docs-helper follow up"),
         )
-        # `default_mode = "interactive"` makes plain prompts interactive, `b:` forces background
-        interactive_cfg = agy_bar._deep_merge(self.config, {"general": {"default_mode": "interactive"}})
+        # `default_mode = "background"` makes plain prompts background, `t:` forces interactive
+        bg_cfg = agy_bar._deep_merge(self.config, {"general": {"default_mode": "background"}})
         self.assertEqual(
-            agy_bar.route_input("explain git rebase", interactive_cfg, self.projects),
-            agy_bar.RunAgyAction(prompt="explain git rebase", interactive=True),
+            agy_bar.route_input("explain git rebase", bg_cfg, self.projects),
+            agy_bar.RunAgyAction(prompt="explain git rebase", interactive=False),
         )
         self.assertEqual(
-            agy_bar.route_input("b: doc: quick lookup", interactive_cfg, self.projects),
-            agy_bar.RunAgyAction(prompt="/docs-helper quick lookup", interactive=False),
+            agy_bar.route_input("t: doc: quick lookup", bg_cfg, self.projects),
+            agy_bar.RunAgyAction(prompt="/docs-helper quick lookup", interactive=True),
+        )
+        self.assertEqual(
+            agy_bar.route_input("t:", bg_cfg, self.projects),
+            agy_bar.RunAgyAction(prompt="", interactive=True),
         )
 
     def test_terminal_argv_builder(self) -> None:

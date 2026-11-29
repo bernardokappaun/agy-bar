@@ -55,7 +55,7 @@ BUILTIN_PALETTES: dict[str, dict[str, str]] = {
 DEFAULT_CONFIG: dict[str, Any] = {
     "general": {
         "effort": "low",
-        "default_mode": "background",  # "background" | "interactive"
+        "default_mode": "interactive",  # "interactive" | "background"
         "prompt_icon": "✦",
         "terminal": "auto",
         "editor": "auto",
@@ -1037,15 +1037,27 @@ def build_help_entries(
     """Return list of (prefix_token, display_line) for the interactive help menu."""
     lang = resolve_language(config)
 
+    default_mode = str(config.get("general", {}).get("default_mode", "interactive")).strip().lower()
+    mode_row_en = (
+        ("t:", "t:       —  Interactive terminal")
+        if default_mode == "background"
+        else (">", ">        —  Run in background")
+    )
+    mode_row_pt = (
+        ("t:", "t:       —  Terminal interativo")
+        if default_mode == "background"
+        else (">", ">        —  Rodar em segundo plano")
+    )
+
     builtin_rows: dict[str, list[tuple[str, str]]] = {
         "en": [
-            (">", ">        —  Interactive terminal"),
+            mode_row_en,
             ("p:", "p:       —  Open project (p: app)"),
             ("c:", "c:       —  Continue last chat"),
             ("config", "config   —  Edit settings"),
         ],
         "pt": [
-            (">", ">        —  Terminal interativo"),
+            mode_row_pt,
             ("p:", "p:       —  Abrir projeto (p: app)"),
             ("c:", "c:       —  Continuar última conversa"),
             ("config", "config   —  Editar configurações"),
@@ -1221,21 +1233,21 @@ def route_input(
             if candidate_name and find_project_matches(candidate_name, projects):
                 return ProjectAction(query=candidate_name, prompt=prompt)
 
-    # 7. Mode overrides (`>` forces interactive terminal, `b:` forces background)
-    default_mode = str(config.get("general", {}).get("default_mode", "background")).strip().lower()
-    interactive = default_mode == "interactive"
+    # 7. Mode overrides (`>` runs in background, `t:` forces interactive terminal)
+    default_mode = str(config.get("general", {}).get("default_mode", "interactive")).strip().lower()
+    interactive = default_mode != "background"
     remaining = text
 
     if remaining.startswith(">"):
-        interactive = True
+        interactive = False
         remaining = remaining[1:].strip()
         if not remaining:
-            return RunAgyAction(prompt="", interactive=True, workdir=default_workdir)
-    elif remaining.lower().startswith("b:"):
-        interactive = False
+            return None
+    elif remaining.lower().startswith("t:"):
+        interactive = True
         remaining = remaining[2:].strip()
         if not remaining:
-            return None
+            return RunAgyAction(prompt="", interactive=True, workdir=default_workdir)
 
     # 8. User-configured [shortcuts] (longest key first, case-insensitive)
     prompt = _expand_shortcut(remaining, config)
