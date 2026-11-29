@@ -114,37 +114,57 @@ class TestRoutingAndHelp(unittest.TestCase):
         )
 
     def test_english_natural_phrases_and_hijack_prevention(self) -> None:
-        self.assertEqual(
-            agy_bar.route_input("open project alpha-app: Add Tests", self.config, self.projects),
-            agy_bar.ProjectAction(query="alpha-app", prompt="Add Tests"),
-        )
-        # Known project matches `work on <name>`
-        self.assertEqual(
-            agy_bar.route_input("work on alpha-app: Refactor parser", self.config, self.projects),
-            agy_bar.ProjectAction(query="alpha-app", prompt="Refactor parser"),
-        )
-        # Non-project phrase MUST NOT be hijacked (defaults to interactive terminal)
-        normal = agy_bar.route_input("work on a regex for nginx logs", self.config, self.projects)
-        self.assertEqual(
-            normal,
-            agy_bar.RunAgyAction(prompt="work on a regex for nginx logs", interactive=True),
-        )
+        for phrase, exp_q, exp_p in (
+            ("open project alpha-app: Add Tests", "alpha-app", "Add Tests"),
+            ("let's work on the project alpha-app: Refactor", "alpha-app", "Refactor"),
+            ("can you open my repo beta-tools please", "beta-tools", ""),
+            ("switch to beta-tools: fix bug", "beta-tools", "fix bug"),
+            ("work on alpha-app: Refactor parser", "alpha-app", "Refactor parser"),
+            ("list projects", "", ""),
+        ):
+            self.assertEqual(
+                agy_bar.route_input(phrase, self.config, self.projects),
+                agy_bar.ProjectAction(query=exp_q, prompt=exp_p),
+                f"Failed for {phrase!r}",
+            )
+        # Non-project phrases MUST NOT be hijacked (defaults to interactive terminal)
+        for normal_prompt in (
+            "work on a regex for nginx logs",
+            "switch to dark mode",
+            "create a new project in rust",
+            "explain the project structure",
+        ):
+            self.assertEqual(
+                agy_bar.route_input(normal_prompt, self.config, self.projects),
+                agy_bar.RunAgyAction(prompt=normal_prompt, interactive=True),
+                f"Incorrectly hijacked {normal_prompt!r}",
+            )
 
     def test_portuguese_natural_phrases_and_hijack_prevention(self) -> None:
-        self.assertEqual(
-            agy_bar.route_input("vamos trabalhar no projeto alpha-app: revisar bugs", self.config, self.projects),
-            agy_bar.ProjectAction(query="alpha-app", prompt="revisar bugs"),
-        )
-        self.assertEqual(
-            agy_bar.route_input("abrir projeto beta-tools", self.config, self.projects),
-            agy_bar.ProjectAction(query="beta-tools", prompt=""),
-        )
-        # Non-project PT prompt falls through to agy
-        normal = agy_bar.route_input("quero trabalhar em um resumo de fisica", self.config, self.projects)
-        self.assertEqual(
-            normal,
-            agy_bar.RunAgyAction(prompt="quero trabalhar em um resumo de fisica", interactive=True),
-        )
+        for phrase, exp_q, exp_p in (
+            ("vamos trabalhar no projeto alpha-app: revisar bugs", "alpha-app", "revisar bugs"),
+            ("abra o projeto alpha-app", "alpha-app", ""),
+            ("por favor abre o repositório beta-tools agora", "beta-tools", ""),
+            ("bora mexer no alpha-app", "alpha-app", ""),
+            ("voltar pro beta-tools: ajustar tema", "beta-tools", "ajustar tema"),
+            ("meus projetos", "", ""),
+        ):
+            self.assertEqual(
+                agy_bar.route_input(phrase, self.config, self.projects),
+                agy_bar.ProjectAction(query=exp_q, prompt=exp_p),
+                f"Failed for {phrase!r}",
+            )
+        # Non-project PT prompts fall through to agy
+        for normal_prompt in (
+            "quero trabalhar em um resumo de fisica",
+            "criar um projeto novo em python",
+            "explicar o projeto de lei",
+        ):
+            self.assertEqual(
+                agy_bar.route_input(normal_prompt, self.config, self.projects),
+                agy_bar.RunAgyAction(prompt=normal_prompt, interactive=True),
+                f"Incorrectly hijacked {normal_prompt!r}",
+            )
 
     def test_interactive_continue_default_mode_and_shortcuts(self) -> None:
         # Default plain prompt opens interactive terminal & longest shortcut key (`docs:` vs `doc:`) wins

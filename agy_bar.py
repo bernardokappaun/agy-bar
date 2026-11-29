@@ -935,7 +935,8 @@ def clean_project_query(raw: str) -> str:
     cleaned = raw.strip()
     cleaned = re.sub(r"[\s.,!?]+$", "", cleaned)
     cleaned = re.sub(
-        r"\s+(?:with\s+agy|in\s+(?:the\s+)?terminal|com\s+(?:o\s+)?agy|no\s+terminal)$",
+        r"\s+(?:with\s+agy|in\s+(?:the\s+)?terminal|for\s+me|please|now|"
+        r"com\s+(?:o\s+)?agy|no\s+terminal|por\s+favor|pra\s+mim|agora)$",
         "",
         cleaned,
         flags=re.IGNORECASE,
@@ -1118,38 +1119,97 @@ class RunAgyAction:
 
 Action = HelpAction | ConfigAction | ContinueAction | ProjectAction | RunAgyAction
 
-_HELP_TRIGGERS = frozenset({"help", "/help", "!help", "?", "ajuda", "/ajuda", "!ajuda"})
-_CONFIG_TRIGGERS = frozenset(
-    {"config", "/config", "configs", "settings", "/settings", "prefs", "configurar", "/configurar"}
+_HELP_TRIGGERS = frozenset(
+    {
+        "help",
+        "/help",
+        "!help",
+        "?",
+        "commands",
+        "shortcuts",
+        "ajuda",
+        "/ajuda",
+        "!ajuda",
+        "comandos",
+        "atalhos",
+    }
 )
-_BARE_CONTINUE_TRIGGERS = frozenset({"c", "c:", "continue", "continuar"})
+_CONFIG_TRIGGERS = frozenset(
+    {
+        "config",
+        "/config",
+        "configs",
+        "configurar",
+        "/configurar",
+        "configuracao",
+        "configuracoes",
+        "preferencias",
+        "opcoes",
+        "settings",
+        "/settings",
+        "prefs",
+        "preferences",
+        "options",
+    }
+)
+_BARE_CONTINUE_TRIGGERS = frozenset(
+    {
+        "c",
+        "c:",
+        "continue",
+        "resume",
+        "last chat",
+        "continue chat",
+        "continuar",
+        "retomar",
+        "ultima conversa",
+        "continuar conversa",
+    }
+)
 
 _BARE_PROJECT_RE = re.compile(
-    r"^(?:p|proj|project|projects|projeto|projetos)\s*:?\s*$"
+    r"^(?:p|proj|project|projects|projeto|projetos|repo|repos|repositorios|"
+    r"(?:list|show|open|my)\s+projects|(?:listar|mostrar|abrir|ver|meus)\s+projetos)\s*:?\s*$"
 )
-_PREFIX_PROJECT_RE = re.compile(r"^(?:p|proj|project|projeto):(.*)$")
+_PREFIX_PROJECT_RE = re.compile(r"^(?:p|proj|project|projeto|repo|repositorio):(.*)$")
 
-# Explicit natural phrases containing the word "project" / "projeto"
+# Explicit natural phrases containing "project" / "projeto" / "repo" / "workspace"
 _EXPLICIT_NATURAL_PROJECT_RES = (
+    # English conversational / imperative phrases
     re.compile(
-        r"^(?:open|enter|go\s+to|work\s+on|continue|switch\s+to)\s+(?:the\s+)?project\s+(.+)$"
+        r"^(?:(?:let'?s|please|can\s+you|could\s+you|i\s+want\s+to|i'?d\s+like\s+to|wanna|need\s+to|help\s+me)\s+)?"
+        r"(?:open|launch|start|load|enter|access|visit|check|inspect|edit|code|develop|build|debug|review|resume|continue|focus|work|go|switch|jump|move|head|get|cd)"
+        r"(?:\s+(?:on|in|into|to|at|over\s+to|back\s+to|up))?"
+        r"(?:\s+(?:the|my|this|our))?"
+        r"\s+(?:project|repo|repository|workspace)\s+(.+)$"
     ),
-    re.compile(r"^project\s+(.+)$"),
+    re.compile(r"^(?:project|repo|repository|workspace)\s+(.+)$"),
+    # Portuguese conversational / imperative phrases
     re.compile(
-        r"^(?:(?:vamos|bora|quero|pode)\s+)?(?:trabalhar|mexer|focar|continuar)\s+"
-        r"(?:no|na|em|num|numa)\s+(?:o\s+)?projeto\s+(.+)$"
+        r"^(?:(?:vamos|bora|vamo|quero|queria|preciso|pode|poderia|por\s+favor|me\s+ajuda\s+a|vou)\s+)?"
+        r"(?:abrir|abre|abra|iniciar|inicia|inicie|carregar|carrega|carregue|entrar|entra|entre|"
+        r"acessar|acessa|acesse|ir|vai|va|voltar|volta|volte|trocar|troca|troque|mudar|muda|mude|"
+        r"trabalhar|trabalha|trabalhe|mexer|mexe|mexa|focar|foca|foque|continuar|continua|continue|"
+        r"retomar|retoma|retome|codar|programar|editar|edita|edite|revisar|revisa|revise|olhar|olha|olhe|ver|veja)"
+        r"(?:\s+(?:no|na|em|num|numa|para|pro|pra|ao|o|a|meu|nosso|este|esse))*"
+        r"\s+(?:projeto|repositorio|repo|workspace)\s+(.+)$"
     ),
-    re.compile(
-        r"^(?:(?:vamos|bora|quero|pode)\s+)?(?:abrir|abre|entrar|entra|ir)\s+"
-        r"(?:(?:no|na|para\s+o|para|pro|pra|o)\s+)?projeto\s+(.+)$"
-    ),
-    re.compile(r"^projeto\s+(.+)$"),
+    re.compile(r"^(?:projeto|repositorio|repo)\s+(.+)$"),
 )
 
 # Implicit natural phrases (ONLY routed if candidate matches an existing project)
 _IMPLICIT_NATURAL_PROJECT_RES = (
-    re.compile(r"^(?:work\s+on|open)\s+(.+)$"),
-    re.compile(r"^(?:vamos|bora|quero)\s+(?:trabalhar|mexer|focar)\s+(?:no|na|em)\s+(.+)$"),
+    re.compile(
+        r"^(?:(?:let'?s|please|can\s+you|could\s+you|i\s+want\s+to|wanna|need\s+to)\s+)?"
+        r"(?:open|launch|enter|edit|resume|continue|work\s+on|focus\s+on|switch\s+to|go\s+to|jump\s+to|back\s+to|code\s+(?:on|in))\s+(.+)$"
+    ),
+    re.compile(
+        r"^(?:(?:vamos|bora|vamo|quero|queria|preciso|pode|poderia|por\s+favor|vou)\s+)?"
+        r"(?:abrir|abre|abra|entrar\s+(?:no|na|em)|ir\s+(?:para\s+o|para|pro|pra|no|na)|"
+        r"trabalhar\s+(?:no|na|em)|mexer\s+(?:no|na|em)|focar\s+(?:no|na|em)|"
+        r"continuar(?:\s+(?:no|na|em|o|a))?|retomar(?:\s+(?:o|a))?|"
+        r"voltar\s+(?:para\s+o|para|pro|pra|no|na)|codar\s+(?:no|na|em))\s+(.+)$"
+    ),
 )
 
 
