@@ -43,13 +43,14 @@ class TestRoutingAndHelp(unittest.TestCase):
         default_entries = agy_bar.build_help_entries(self.config, home_dir=Path("/nonexistent"))
         joined_en = "\n".join(line for _, line in default_entries)
         self.assertIn(">        —  Run in background", joined_en)
+        self.assertIn("$        —  Run shell cmd (agy on error)", joined_en)
         self.assertIn("Open project", joined_en)
         self.assertIn("Continue last chat", joined_en)
         self.assertIn("Edit settings", joined_en)
         self.assertNotIn("Abrir projeto", joined_en)
         self.assertIn("docs:", joined_en)
         self.assertIn("Search project documentation", joined_en)
-        for _, line in default_entries[:4]:
+        for _, line in default_entries[:5]:
             self.assertLessEqual(len(line), 44, f"Help entry too wide: {line!r}")
 
         # Portuguese selected explicitly
@@ -57,11 +58,12 @@ class TestRoutingAndHelp(unittest.TestCase):
         pt_entries = agy_bar.build_help_entries(pt_cfg, home_dir=Path("/nonexistent"))
         joined_pt = "\n".join(line for _, line in pt_entries)
         self.assertIn(">        —  Rodar em segundo plano", joined_pt)
+        self.assertIn("$        —  Rodar no terminal (agy se erro)", joined_pt)
         self.assertIn("Abrir projeto", joined_pt)
         self.assertIn("Continuar última conversa", joined_pt)
         self.assertIn("Editar configurações", joined_pt)
         self.assertNotIn("Open project", joined_pt)
-        for _, line in pt_entries[:4]:
+        for _, line in pt_entries[:5]:
             self.assertLessEqual(len(line), 44, f"Help entry too wide: {line!r}")
 
         # Auto follows LANG
