@@ -1,5 +1,8 @@
 # agy-bar
 
+[![Tests](https://github.com/bernardokappaun/agy-bar/actions/workflows/tests.yml/badge.svg)](https://github.com/bernardokappaun/agy-bar/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A lightweight, native Wayland Spotlight-style launcher bar for the **Antigravity CLI (`agy`)**, built on top of [fuzzel](https://codeberg.org/dnkl/fuzzel) with **live COSMIC Desktop theme synchronization** and **0 MB idle RAM**.
 
 ![agy-bar demo](assets/demo.gif)
