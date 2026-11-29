@@ -41,14 +41,14 @@ BUILTIN_PALETTES: dict[str, dict[str, str]] = {
         "border": "2e2e2eff",
     },
     "light": {
-        "background": "f2f2f2ff",
+        "background": "ddddddff",
         "text": "1b1b1bff",
         "prompt": "1b1b1bff",
         "input": "1b1b1bff",
         "match": "007a8cff",
-        "selection": "e0e0e0ff",
+        "selection": "e8e8e8ff",
         "selection_text": "1b1b1bff",
-        "border": "ccccccff",
+        "border": "abababff",
     },
 }
 
