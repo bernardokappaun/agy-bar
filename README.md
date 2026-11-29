@@ -2,6 +2,8 @@
 
 A lightweight, native Wayland Spotlight-style launcher bar for the **Antigravity CLI (`agy`)**, built on top of [fuzzel](https://codeberg.org/dnkl/fuzzel) with **live COSMIC Desktop theme synchronization** and **0 MB idle RAM**.
 
+![agy-bar demo](assets/demo.gif)
+
 - **Zero background daemon:** launches instantly on your global hotkey and exits immediately.
 - **Live system theme sync:** automatically mirrors your COSMIC Desktop Dark/Light mode, colors, corner roundness, and interface font every time you open the bar—no manual re-theming when you change system appearance.
 - **Per-field manual overrides:** override any individual visual property (background, accent, border radius, font, width, etc.) in `~/.config/agy-bar/config.toml` while keeping the rest synced with your desktop.
