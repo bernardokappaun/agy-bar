@@ -38,8 +38,17 @@ class TestAssistedShellPureHelpers(unittest.TestCase):
         )
         # Bare `$` exits cleanly
         self.assertIsNone(agy_bar.route_input("$", self.config, self.projects))
-        # Currency and env-var prompts MUST stay normal agy prompts
-        for normal in ("$100 in BRL", "$PATH is broken", "$HOME permissions", "$AAPL stock"):
+        # No-space `$<executable>` works when the first token exists in $PATH
+        self.assertEqual(
+            agy_bar.route_input("$ls -la", self.config, self.projects),
+            agy_bar.AssistedShellAction(command="ls -la"),
+        )
+        self.assertEqual(
+            agy_bar.route_input("$echo hello", self.config, self.projects),
+            agy_bar.AssistedShellAction(command="echo hello"),
+        )
+        # Currency, env-var, and non-executable prompts MUST stay normal agy prompts
+        for normal in ("$100 in BRL", "$PATH is broken", "$HOME permissions", "$AAPL stock", "$nonexistent_var_xyz why"):
             self.assertEqual(
                 agy_bar.route_input(normal, self.config, self.projects),
                 agy_bar.RunAgyAction(prompt=normal, interactive=True),

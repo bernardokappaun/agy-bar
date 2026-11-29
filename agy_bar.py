@@ -1355,12 +1355,24 @@ def route_input(
     if norm in _CONFIG_TRIGGERS:
         return ConfigAction()
 
-    # 1b. Assisted shell command (`$ <cmd>`, requires whitespace after `$` so `$100` / `$PATH` are never hijacked)
+    # 1b. Assisted shell command:
+    # - `$ <cmd>` (with space) always runs as a shell command
+    # - `$<cmd>` (no space) runs if the first word is an executable in $PATH (never hijacks `$100` / `$PATH` / `$AAPL`)
     if text == "$":
         return None
-    if text.startswith("$") and len(text) > 1 and text[1].isspace():
-        cmd = text[1:].strip()
-        return AssistedShellAction(command=cmd, workdir=default_workdir) if cmd else None
+    if text.startswith("$") and len(text) > 1:
+        if text[1].isspace():
+            cmd = text[1:].strip()
+            return AssistedShellAction(command=cmd, workdir=default_workdir) if cmd else None
+        candidate = text[1:].strip()
+        first_word = candidate.split(None, 1)[0] if candidate else ""
+        if (
+            first_word
+            and not first_word[0].isdigit()
+            and not first_word.isupper()
+            and shutil.which(first_word)
+        ):
+            return AssistedShellAction(command=candidate, workdir=default_workdir)
 
     # 2. Continue last conversation (`c`, `c:`, `c: <prompt>`)
     if norm in _BARE_CONTINUE_TRIGGERS:
