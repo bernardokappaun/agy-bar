@@ -182,15 +182,19 @@ class TestRoutingAndHelp(unittest.TestCase):
             agy_bar.RunAgyAction(prompt="/full-docs explain theme sync", interactive=False),
         )
         self.assertIsNone(agy_bar.route_input(">", self.config, self.projects))
-        # Continue last chat (`c`, `c:`, `c: prompt`)
-        for trigger in ("c", "C", "c:", "continue", "continuar"):
+        # Continue last chat (`-c`, `--continue`, `-c <prompt>`)
+        for trigger in ("-c", "-C", "--continue", "continue", "continuar"):
             self.assertEqual(
                 agy_bar.route_input(trigger, self.config, self.projects),
                 agy_bar.ContinueAction(prompt=""),
             )
         self.assertEqual(
-            agy_bar.route_input("c: doc: follow up", self.config, self.projects),
+            agy_bar.route_input("-c doc: follow up", self.config, self.projects),
             agy_bar.ContinueAction(prompt="/docs-helper follow up"),
+        )
+        self.assertEqual(
+            agy_bar.route_input("--continue summarize this", self.config, self.projects),
+            agy_bar.ContinueAction(prompt="summarize this"),
         )
         # `default_mode = "background"` makes plain prompts background, `t:` forces interactive
         bg_cfg = agy_bar._deep_merge(self.config, {"general": {"default_mode": "background"}})
@@ -216,7 +220,7 @@ class TestRoutingAndHelp(unittest.TestCase):
 
         # Unknown prefix typos (including doubled single-letter prefixes & custom shortcuts)
         self.assertEqual(agy_bar.suggest_typo_correction("pp: alpha-app", self.config), "p: alpha-app")
-        self.assertEqual(agy_bar.suggest_typo_correction("cc: follow up", self.config), "c: follow up")
+        self.assertEqual(agy_bar.suggest_typo_correction("tt: follow up", self.config), "t: follow up")
         self.assertEqual(agy_bar.suggest_typo_correction("docss: query", self.config), "docs: query")
 
         # Normal prompts, greetings, and URLs MUST NOT trigger typo confirmation

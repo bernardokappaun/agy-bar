@@ -84,8 +84,8 @@ bindsym $mod+Shift+a exec agy-bar
 | `p:` / `projects` / `projetos` | Opens a fuzzy picker of your discovered project directories and launches `agy` inside a terminal in that project. |
 | `p: <name>` or `p: <name>: <prompt>` | Jumps straight into `<name>` (or opens the picker if ambiguous), optionally passing an initial interactive prompt. |
 | `open project <name>` / `work on <name>` *(and PT: `abrir projeto <name>` / `trabalhar no projeto <name>`)* | Natural-language project triggers (optional `: <prompt>`). `work on <name>` only triggers if `<name>` matches an existing project, so normal AI prompts are never hijacked. |
-| `c` / `c:` / `c: <prompt>` | **Continue last chat:** opens your terminal with `agy -c` (or `agy -c -i "<prompt>"`). |
-| `<shortcut>: <prompt>` | Expands any custom prefix defined under `[shortcuts]` in `config.toml` (composable with `>`, `t:`, and `c:`). |
+| `-c` / `-c <prompt>` | **Continue last chat:** opens your terminal with `agy -c` (or `agy -c -i "<prompt>"`; also accepts `--continue`). |
+| `<shortcut>: <prompt>` | Expands any custom prefix defined under `[shortcuts]` in `config.toml` (composable with `>`, `t:`, and `-c`). |
 | `config` / `settings` / `configurar` | Opens `~/.config/agy-bar/config.toml` directly in your editor (`cosmic-edit`, `$VISUAL`, or configured `editor`). |
 | `help` / `/help` / `?` / `ajuda` | Opens an interactive help menu listing built-in commands, your `[shortcuts]`, and global skills from `~/.gemini/config/skills/`. |
 

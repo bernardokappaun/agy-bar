@@ -1083,14 +1083,14 @@ def build_help_entries(
             mode_row_en,
             ("$", "$        —  Run shell cmd (agy on error)"),
             ("p:", "p:       —  Open project (p: app)"),
-            ("c:", "c:       —  Continue last chat"),
+            ("-c", "-c       —  Continue last chat"),
             ("config", "config   —  Edit settings"),
         ],
         "pt": [
             mode_row_pt,
             ("$", "$        —  Rodar no terminal (agy se erro)"),
             ("p:", "p:       —  Abrir projeto (p: app)"),
-            ("c:", "c:       —  Continuar última conversa"),
+            ("-c", "-c       —  Continuar última conversa"),
             ("config", "config   —  Editar configurações"),
         ],
     }
@@ -1197,8 +1197,8 @@ _CONFIG_TRIGGERS = frozenset(
 )
 _BARE_CONTINUE_TRIGGERS = frozenset(
     {
-        "c",
-        "c:",
+        "-c",
+        "--continue",
         "continue",
         "resume",
         "last chat",
@@ -1209,6 +1209,7 @@ _BARE_CONTINUE_TRIGGERS = frozenset(
         "continuar conversa",
     }
 )
+_CONTINUE_PREFIX_RE = re.compile(r"^(?:-c|--continue)\s+(.+)$", re.IGNORECASE)
 
 _BARE_PROJECT_RE = re.compile(
     r"^(?:p|proj|project|projects|projeto|projetos|repo|repos|repositorios|"
@@ -1303,11 +1304,11 @@ def suggest_typo_correction(raw_input: str, config: dict[str, Any]) -> str | Non
         if rest.startswith("//"):
             return None
         prefix_lower = raw_prefix.lower()
-        known_prefixes = {"p", "proj", "project", "projeto", "repo", "repositorio", "c", "t"}
+        known_prefixes = {"p", "proj", "project", "projeto", "repo", "repositorio", "t"}
         known_prefixes.update(sc.key.lower() for sc in parse_shortcuts(config))
         if prefix_lower not in known_prefixes:
-            # Handle doubled single-letter typos like `pp:`, `cc:`, `tt:`
-            if len(prefix_lower) == 2 and prefix_lower[0] == prefix_lower[1] and prefix_lower[0] in ("p", "c", "t"):
+            # Handle doubled single-letter typos like `pp:`, `tt:`
+            if len(prefix_lower) == 2 and prefix_lower[0] == prefix_lower[1] and prefix_lower[0] in ("p", "t"):
                 return f"{prefix_lower[0]}:{rest}"
             matches = difflib.get_close_matches(prefix_lower, sorted(known_prefixes), n=1, cutoff=0.72)
             if matches:
@@ -1374,11 +1375,12 @@ def route_input(
         ):
             return AssistedShellAction(command=candidate, workdir=default_workdir)
 
-    # 2. Continue last conversation (`c`, `c:`, `c: <prompt>`)
+    # 2. Continue last conversation (`-c`, `--continue`, `-c <prompt>`)
     if norm in _BARE_CONTINUE_TRIGGERS:
         return ContinueAction(prompt="")
-    if norm.startswith("c:"):
-        rest = text[2:].strip()
+    cont_match = _CONTINUE_PREFIX_RE.match(text)
+    if cont_match:
+        rest = cont_match.group(1).strip()
         return ContinueAction(prompt=_expand_shortcut(rest, config) if rest else "")
 
     # 3. Bare project picker trigger
@@ -2213,7 +2215,7 @@ def run_help_flow(
     if selected_token is None:
         selected_token = picked.split()[0]
 
-    if selected_token in ("p:", "c:", "config"):
+    if selected_token in ("p:", "-c", "config"):
         return selected_token
 
     rest = run_fuzzel(

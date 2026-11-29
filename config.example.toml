@@ -16,7 +16,7 @@ default_mode = "interactive"
 # Leading icon shown in the launcher bar
 prompt_icon = "✦"
 
-# Terminal emulator for interactive commands (default prompts, `$`, `t:`, `p:`, `c:`).
+# Terminal emulator for interactive commands (default prompts, `$`, `t:`, `p:`, `-c`).
 # "auto" checks: cosmic-term, ghostty, kitty, foot, alacritty, wezterm, $TERMINAL.
 # You can also provide an explicit command prefix, e.g. "ghostty -e" or "kitty --".
 terminal = "auto"
